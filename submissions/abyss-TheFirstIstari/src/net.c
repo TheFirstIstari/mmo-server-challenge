@@ -1,0 +1,323 @@
+// Network + threads. Linux-only (epoll, recvmmsg, timer cadence).
+#include "net.h"
+#include "fanout.h"
+#include "util.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/ip.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define NPORTS 16
+#define RBATCH 64
+#define RBUF 2048
+
+static atomic_bool g_stop;
+
+typedef struct {
+    sim_t *sim;
+    ring_t *rings;
+    udp_rx_t **urx;
+    int *fds;
+    int n_rx, n_fan;
+    fan_w_t **fanw;
+    pthread_barrier_t bar;
+    atomic_uint *rx_tick;
+    int stats;
+    session_t **zombies;
+    size_t zn, zcap;
+    uint64_t n_conn;
+} net_t;
+
+typedef struct {
+    net_t *n;
+    int id;
+    int *ports;
+    int nports;
+} rx_arg_t;
+
+typedef struct {
+    net_t *n;
+    int id;
+} fan_arg_t;
+
+static void on_bye(const struct sockaddr *a, socklen_t l, uint32_t id, void *ctx) {
+    int fd = *(int *)ctx;
+    uint8_t b[5] = {K_BYE};
+    wr32le(b + 1, id);
+    sendto(fd, b, sizeof b, 0, a, l);
+}
+
+static void *rx_thread(void *arg) {
+    rx_arg_t *r = arg;
+    net_t *n = r->n;
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) die("epoll\n");
+    for (int i = 0; i < r->nports; i++) {
+        struct epoll_event e = {.events = EPOLLIN, .data.u32 = (uint32_t)r->ports[i]};
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, n->fds[r->ports[i]], &e)) die("epoll add\n");
+    }
+    struct mmsghdr msgs[RBATCH];
+    struct iovec iov[RBATCH];
+    static __thread uint8_t bufs[RBATCH][RBUF];
+    static __thread struct sockaddr_storage addrs[RBATCH];
+    struct epoll_event evs[16];
+    uint8_t reply[DGRAM_MAX];
+    while (!atomic_load(&g_stop)) {
+        int nev = epoll_wait(ep, evs, 16, 50);
+        uint32_t tick = atomic_load(&n->rx_tick[r->id]);
+        uint64_t now = now_ns();
+        for (int e = 0; e < nev; e++) {
+            int port = (int)evs[e].data.u32;
+            for (;;) {
+                for (int i = 0; i < RBATCH; i++) {
+                    iov[i].iov_base = bufs[i];
+                    iov[i].iov_len = RBUF;
+                    msgs[i].msg_hdr.msg_name = &addrs[i];
+                    msgs[i].msg_hdr.msg_namelen = sizeof addrs[i];
+                    msgs[i].msg_hdr.msg_iov = &iov[i];
+                    msgs[i].msg_hdr.msg_iovlen = 1;
+                    msgs[i].msg_hdr.msg_control = NULL;
+                    msgs[i].msg_hdr.msg_controllen = 0;
+                    msgs[i].msg_len = 0;
+                }
+                int got = recvmmsg(n->fds[port], msgs, RBATCH, 0, NULL);
+                if (got <= 0) break;
+                for (int i = 0; i < got; i++) {
+                    size_t rl = udp_on_dgram(n->urx[port], bufs[i], msgs[i].msg_len,
+                                             (struct sockaddr *)&addrs[i],
+                                             msgs[i].msg_hdr.msg_namelen, reply, tick, now);
+                    if (rl)
+                        sendto(n->fds[port], reply, rl, 0,
+                               (struct sockaddr *)&addrs[i], msgs[i].msg_hdr.msg_namelen);
+                }
+            }
+        }
+        for (int i = 0; i < r->nports; i++)
+            udp_sweep(n->urx[r->ports[i]], tick, now, on_bye, &n->fds[r->ports[i]]);
+    }
+    close(ep);
+    return NULL;
+}
+
+static void zombie_push(net_t *n, session_t *s) {
+    if (n->zn == n->zcap) {
+        size_t nc = n->zcap ? n->zcap * 2 : 256;
+        session_t **p = realloc(n->zombies, nc * sizeof *p);
+        if (!p) die("zombie oom\n");
+        n->zombies = p;
+        n->zcap = nc;
+    }
+    n->zombies[n->zn++] = s;
+}
+
+static void apply_ev(net_t *n, ev_t *e, uint32_t tick) {
+    sim_t *s = n->sim;
+    session_t *sess = e->s;
+    switch (e->kind) {
+    case EV_CONN:
+        n->n_conn++;
+        break;
+    case EV_MSG: {
+        if (atomic_load(&sess->dead)) break;
+        uint16_t slot = sess->slot;
+        cmsg_t *m = &e->m;
+        if (m->op == C_HELLO) {
+            if (slot != SLOT_NONE) break; // duplicate HELLO: ignore
+            float x, y; uint32_t id;
+            slot = sim_add(s, sess, m->name, &x, &y, &id);
+            if (slot == SLOT_NONE) { // server full (64k): drop
+                atomic_store(&sess->kill_req, true);
+                break;
+            }
+            const char *nm = s->names + (size_t)slot * 17;
+            s_welcome(&sess->stage, id, tick, x, y, nm, strlen(nm));
+            float hx, hy;
+            sim_hotspot(s, tick, &hx, &hy);
+            s_hotspot(&sess->stage, tick, hx, hy, HOTSPOT_RADIUS);
+            break;
+        }
+        if (slot == SLOT_NONE) break;
+        if (m->op == C_MOVE) {
+            sim_move(s, slot, m->seq, m->dx, m->dy);
+        } else if (m->op == C_USE) {
+            uint16_t o; uint64_t b;
+            if (sim_use(s, slot, tick, &o, &b))
+                s_result(&sess->stage, m->seq, o, b);
+            else
+                s_reject(&sess->stage, C_USE, R_TOO_SOON);
+        } else if (m->op == C_LAYER) {
+            if (m->layer != s->layers[slot]) // open map: only layer 0
+                s_reject(&sess->stage, C_LAYER, R_LAYER);
+        }
+        break;
+    }
+    case EV_EXT:
+        free(e->ext.p); // M3: game handlers
+        break;
+    case EV_ACK:
+        sess_ack(sess, e->aux);
+        break;
+    case EV_CLOSE:
+        if (sess->slot != SLOT_NONE) sim_remove(s, sess->slot);
+        zombie_push(n, sess);
+        break;
+    }
+}
+
+static void *fan_thread(void *arg) {
+    fan_arg_t *f = arg;
+    net_t *n = f->n;
+    extern atomic_uint g_tick;
+    for (;;) {
+        pthread_barrier_wait(&n->bar); // B1: pre-work done
+        if (!atomic_load(&g_stop))
+            fan_shard(n->fanw[f->id], n->sim, atomic_load(&g_tick), f->id, n->n_fan, n->fds);
+        pthread_barrier_wait(&n->bar); // B2: shard done
+        if (atomic_load(&g_stop)) break;
+    }
+    return NULL;
+}
+
+atomic_uint g_tick;
+
+static void on_sig(int sig) {
+    (void)sig;
+    atomic_store(&g_stop, true);
+}
+
+static int mk_sock(int port) {
+    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) die("socket: %s\n", strerror(errno));
+    int off = 0;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off); // dual-stack
+    int sz = 32 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+    sz = 16 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+    int df = IP_PMTUDISC_DO; // skip hashed IP-id generation
+    setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &df, sizeof df);
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    struct sockaddr_in6 a;
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a)) die("bind %d: %s\n", port, strerror(errno));
+    return fd;
+}
+
+int net_run(cfg_t *cfg) {
+    net_t n;
+    memset(&n, 0, sizeof n);
+    n.n_rx = cfg->n_rx; n.n_fan = cfg->n_fan;
+    n.stats = cfg->stats;
+    static sim_t sim;
+    n.sim = &sim;
+    sim_init(&sim, cfg->seed, cfg->rng_seed);
+    fan_init();
+
+    n.fds = malloc(NPORTS * sizeof *n.fds);
+    n.urx = malloc(NPORTS * sizeof *n.urx);
+    n.rings = malloc((size_t)n.n_rx * sizeof *n.rings);
+    n.rx_tick = malloc((size_t)n.n_rx * sizeof *n.rx_tick);
+    n.fanw = malloc((size_t)n.n_fan * sizeof *n.fanw);
+    if (!n.fds || !n.urx || !n.rings || !n.rx_tick || !n.fanw) die("net oom\n");
+    for (int i = 0; i < NPORTS; i++) n.fds[i] = mk_sock(cfg->port_base + i);
+    uint64_t boot = now_ns();
+    for (int i = 0; i < n.n_rx; i++) {
+        if (ring_init(&n.rings[i], 16)) die("ring oom\n");
+        atomic_init(&n.rx_tick[i], 0);
+    }
+    for (int i = 0; i < NPORTS; i++) {
+        n.urx[i] = udp_rx_new(&n.rings[i % n.n_rx], boot ^ (uint64_t)(i + 1) * 0x9E3779B9u, boot);
+        if (!n.urx[i]) die("urx oom\n");
+        n.urx[i]->port_idx = (uint8_t)i;
+    }
+    for (int i = 0; i < n.n_fan; i++) n.fanw[i] = fan_w_new();
+
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+    pthread_barrier_init(&n.bar, NULL, (unsigned)n.n_fan + 1);
+
+    pthread_t *rx = malloc((size_t)n.n_rx * sizeof *rx);
+    pthread_t *fan = malloc((size_t)n.n_fan * sizeof *fan);
+    rx_arg_t *rxa = malloc((size_t)n.n_rx * sizeof *rxa);
+    fan_arg_t *fana = malloc((size_t)n.n_fan * sizeof *fana);
+    int (*ports)[16] = malloc((size_t)n.n_rx * sizeof *ports);
+    for (int i = 0; i < n.n_rx; i++) {
+        rxa[i].n = &n; rxa[i].id = i;
+        rxa[i].ports = ports[i]; rxa[i].nports = 0;
+        for (int p = 0; p < NPORTS; p++)
+            if (p % n.n_rx == i) ports[i][rxa[i].nports++] = p;
+        pthread_create(&rx[i], NULL, rx_thread, &rxa[i]);
+    }
+    for (int i = 0; i < n.n_fan; i++) {
+        fana[i].n = &n; fana[i].id = i;
+        pthread_create(&fan[i], NULL, fan_thread, &fana[i]);
+    }
+
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    uint32_t tick = 0;
+    uint64_t last_hk = (uint64_t)-1, last_stat = boot;
+    for (;;) {
+        next.tv_nsec += 50000000;
+        if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        uint64_t t0 = now_ns();
+        // zombies from last tick (no thread references them now)
+        for (size_t i = 0; i < n.zn; i++) {
+            sess_free_all(n.zombies[i]);
+            free(n.zombies[i]);
+        }
+        n.zn = 0;
+        // drain inputs
+        ev_t e;
+        for (int i = 0; i < n.n_rx; i++)
+            while (ring_pop(&n.rings[i], &e)) apply_ev(&n, &e, tick);
+        uint64_t t1 = now_ns();
+        // hotspot broadcast on period change
+        uint64_t hk = tick / HOTSPOT_EVERY;
+        if (hk != last_hk) {
+            last_hk = hk;
+            float hx, hy;
+            sim_hotspot(&sim, tick, &hx, &hy);
+            for (uint32_t i = 0; i < sim.n; i++)
+                if (sim.alive[i]) s_hotspot(&sim.sess[i]->stage, tick, hx, hy, HOTSPOT_RADIUS);
+        }
+        sim_step(&sim);
+        fan_build(&sim);
+        uint64_t t2 = now_ns();
+        for (int i = 0; i < n.n_rx; i++)
+            atomic_store(&n.rx_tick[i], tick);
+        atomic_store(&g_tick, tick);
+        pthread_barrier_wait(&n.bar); // B1: fan-out runs
+        pthread_barrier_wait(&n.bar); // B2: fan-out done
+        uint64_t t3 = now_ns();
+        if (n.stats && t3 - last_stat >= 1000000000ULL) {
+            last_stat = t3;
+            uint64_t txb = 0, txd = 0;
+            for (int i = 0; i < n.n_fan; i++) {
+                txb += fan_w_bytes(n.fanw[i]);
+                txd += fan_w_dgrams(n.fanw[i]);
+            }
+            fprintf(stderr,
+                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms tx=%lluMB/%lludg\n",
+                    tick, fan_count(), (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6,
+                    (unsigned long long)txb >> 20, (unsigned long long)txd);
+        }
+        tick++;
+        if (atomic_load(&g_stop)) break;
+    }
+    for (int i = 0; i < n.n_rx; i++) pthread_join(rx[i], NULL);
+    for (int i = 0; i < n.n_fan; i++) pthread_join(fan[i], NULL);
+    return 0;
+}
