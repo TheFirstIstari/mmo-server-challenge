@@ -47,16 +47,18 @@ Tick pipeline (50 ms absolute cadence via timerfd):
    `-ffp-contract=off`, never `-ffast-math` (referee allows 0.01/tick).
 3. Hotspot advance on `tick%1200==0`; queue HOTSPOT reliably to all.
 4. Counting-sort grid (400×400, 25u cells; u16 slots, assert N < 65535) +
-   encode-once 13 B STATE records.
-5. Fan-out per viewer, every tick: recheck visible set (near ≤50 records +
-   leave detect) + near-cell scan for new ≤50 enters (skip visible via
-   gen-stamp). Full circle scan only on the viewer's `(tick+id)%4` turn:
-   far 50–155 records, far enters ≤150 (+INFO reliable, same tick —
-   detect+send coincide, no pending-INFO retraction), far leaves >155.
+   grid-ordered position/id/flag arrays (sequential scan reads).
+5. Fan-out per viewer, every tick: recheck visible set (near ≤50 records,
+   far records on the target's (tick+id)%4 turn, leave detect) + near-cell
+   scan for new ≤50 enters (skip visible via gen-stamp). Full circle scan
+   only on the viewer's (tick+id)%4 turn, for far 50–150 enters (+INFO
+   reliable, same tick — detect+send coincide, no pending-INFO retraction).
    Flags-changed always sent. Reliable (FULL backlog drain — an INFO storm
    MUST NOT delay RESULT past its 2-tick deadline), then STATE, then
-   TICK_END; `seg/nseg` over snapshot-only datagrams, segments ordered
-   largest-first so GSO needs no padding (last may be short).
+   TICK_END; `seg/nseg` over snapshot-only datagrams in BUILD order
+   (TICK_END's datagram last — clients close the tick at TICK_END, so a
+   size-sort turns later records into misses; found at 4k ramp).
+   GSO pads all-but-last segments to the max instead.
 6. `sendmmsg` per port per thread (one entry = one player's GSO bundle).
 7. Sweep: 5 s timeouts, resend unacked >5 ticks inside next snapshot,
    kill >512 KB backlogs.
@@ -85,9 +87,9 @@ O(visible)); territory 64×64 bytes; ore hash O(1).
 Open world (clamp-only movement, trivial LAYER); 2D uniform spawn (thins
 the 60% non-swarmers permanently); snapshot-only sends; viewer (not
 region) sharding, strided (slot%n); SoA + arenas + zero allocs in tick;
-u16 slots; staggered far ring + staggered FULL scans (near recheck every
-tick, circle 1-in-4 — ~2–3× fewer cell visits than reference's 9×9);
-150/155 hysteresis; encode-once records; GSO largest-first (no padding);
+u16 slots; staggered far ring (target-phased records) + staggered full
+scans (near recheck every tick, circle 1-in-4 for enters);
+150/155 hysteresis; direct record writes; GSO build-order (TICK_END last);
 sendmmsg + recvmmsg; full reliable drain per snapshot (RESULT latency
 proof under INFO storms); stateless cookies; dual-stack sockets; DF bit;
 big buffers; slow-client kill; resend-in-snapshot; timerfd cadence; RX
