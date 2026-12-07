@@ -8,6 +8,11 @@ server with a game designed for zero benchmark-quiet systems can take both:
 lower per-tick cost than the reference and a game that costs nothing until
 a human acts.
 
+> NOTE: the GOLDRUSH *theme* (design.md §1) is superseded by
+> `changes/abyss-game/` (graphic-realism night ocean). The server,
+> transport, and architecture design in this change stands unchanged —
+> ABYSS is a zero-cost reskin. Entry folder: `submissions/abyss-…`.
+
 ## What changes
 
 - **Game: GOLDRUSH**, a team claim-war on an open field (no terrain file):
