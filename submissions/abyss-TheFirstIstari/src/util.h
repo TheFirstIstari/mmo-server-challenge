@@ -8,10 +8,6 @@
 
 #define likely(x) __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
-#define MIN(a, b) ((a) < (b) ? (a) : (b))
-#define MAX(a, b) ((a) > (b) ? (a) : (b))
-#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
-
 #define die(...) do { fprintf(stderr, "abyss: " __VA_ARGS__); exit(1); } while (0)
 
 // ---- little-endian (memcpy: alignment-safe, folds to single loads) ----
@@ -19,12 +15,10 @@ static inline void wr16le(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 static inline void wr32le(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static inline void wr64le(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static inline void wrf32le(uint8_t *p, float v) { memcpy(p, &v, 4); }
-static inline void wrf64le(uint8_t *p, double v) { memcpy(p, &v, 8); }
 static inline uint16_t rd16le(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static inline uint32_t rd32le(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static inline uint64_t rd64le(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static inline float rdf32le(const uint8_t *p) { float v; memcpy(&v, p, 4); return v; }
-static inline double rdf64le(const uint8_t *p) { double v; memcpy(&v, p, 8); return v; }
 
 // ---- splitmix64 (hotspot stream, spawns, USE rolls) ----
 typedef struct { uint64_t s; } rng_t;

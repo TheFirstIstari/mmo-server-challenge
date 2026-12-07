@@ -125,7 +125,10 @@ uint64_t fan_w_content(fan_w_t *w) { return w->content; }
 uint64_t fan_w_grows(fan_w_t *w) { return w->grows; }
 static int stats_on(void) {
     static int st = -1;
-    if (st < 0) st = getenv("STATS") ? 1 : 0;
+    if (st < 0) {
+        const char *v = getenv("STATS");
+        st = (v && v[0] != '0') ? 1 : 0;
+    }
     return st;
 }
 

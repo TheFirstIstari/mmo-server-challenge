@@ -25,18 +25,15 @@ int main(void) {
     s_tick_end(&b, 100, 9, 1.5f, 2.5f, 0x43, 0);
     s_reject(&b, C_USE, R_TOO_SOON);
     s_info(&b, 9, "Bo1", 3);
-    size_t sp = s_state_begin(&b, 100);
-    s_state_rec(&b, 9, 10.f, 20.f, 1);
-    s_state_end(&b, sp, 2);
     size_t lp = s_leave_begin(&b, 100);
     put_u32(&b, 11); put_u32(&b, 12);
     s_leave_end(&b, lp, 2);
     int cnt[2] = {0, 0};
     ptrdiff_t used = frames_each(b.p, b.len, cnt, count_cb);
     CHECK(used == (ptrdiff_t)b.len, "walk %td vs %zu", used, b.len);
-    CHECK(cnt[1] == 8, "server frames %d", cnt[1]);
+    CHECK(cnt[1] == 7, "server frames %d", cnt[1]);
 
-    // spot-parse WELCOME and STATE
+    // spot-parse WELCOME (STATE encoding is covered by test_fanout)
     {
         rd_t fr = {b.p, b.len, 0};
         uint16_t fl; uint8_t op;
@@ -136,14 +133,6 @@ int main(void) {
     // xxh32 sanity (matches reference: "" seed 0 = 0x02cc5d05)
     CHECK(xxh32("", 0, 0) == 0x02CC5D05U, "xxh32 empty %08x", xxh32("", 0, 0));
     CHECK(xxh32("abc", 3, 0) == 0x32D153FFU, "xxh32 abc");
-
-    // fixed buffer overflow is reported, not silent
-    {
-        uint8_t mem[16];
-        buf_t f;
-        buf_init_fixed(&f, mem, sizeof mem);
-        CHECK(buf_reserve(&f, 17) == -1, "fixed overflow");
-    }
 
     buf_free(&b);
     if (!fails) printf("test_proto: all ok\n");

@@ -32,7 +32,6 @@ typedef struct {
     int stats;
     session_t **zombies;
     size_t zn, zcap;
-    uint64_t n_conn;
 } net_t;
 
 typedef struct {
@@ -69,6 +68,7 @@ static void *rx_thread(void *arg) {
     static __thread struct sockaddr_storage addrs[RBATCH];
     struct epoll_event evs[16];
     uint8_t reply[DGRAM_MAX];
+    uint64_t last_sweep = 0;
     while (!atomic_load(&g_stop)) {
         int nev = epoll_wait(ep, evs, 16, 50);
         uint32_t tick = atomic_load(&n->rx_tick[r->id]);
@@ -99,8 +99,13 @@ static void *rx_thread(void *arg) {
                 }
             }
         }
-        for (int i = 0; i < r->nports; i++)
-            udp_sweep(n->urx[r->ports[i]], tick, now, on_bye, &n->fds[r->ports[i]]);
+        // Sweep at 4 Hz: a full table scan per wakeup burns MBs of bandwidth
+        // at load, while timeouts are 5 s and kill_req tolerates 250 ms.
+        if (now - last_sweep >= 250000000ULL) {
+            last_sweep = now;
+            for (int i = 0; i < r->nports; i++)
+                udp_sweep(n->urx[r->ports[i]], tick, now, on_bye, &n->fds[r->ports[i]]);
+        }
     }
     close(ep);
     return NULL;
@@ -121,9 +126,6 @@ static void apply_ev(net_t *n, ev_t *e, uint32_t tick) {
     sim_t *s = n->sim;
     session_t *sess = e->s;
     switch (e->kind) {
-    case EV_CONN:
-        n->n_conn++;
-        break;
     case EV_MSG: {
         if (atomic_load(&sess->dead)) break;
         uint16_t slot = sess->slot;

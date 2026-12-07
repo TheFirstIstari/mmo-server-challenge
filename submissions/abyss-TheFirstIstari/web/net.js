@@ -12,6 +12,7 @@ const S = {
 };
 const CREWS = ['Abyssal', 'Vent', 'Trench', 'Pelagic'];
 const CREW_COL = ['#2e86ff', '#ff5e4d', '#43d68a', '#c77dff'];
+const TD = new TextDecoder();
 
 function send(op, payload) {
   if (!S.connected) return;
@@ -44,7 +45,6 @@ function sendChat(text) {
 }
 
 function onFrames(op, dv, q, len, buf) {
-  const T = S.tick;
   if (op === 0x81) { // WELCOME
     S.id = dv.getUint32(q, true);
     S.tick = dv.getUint32(q + 4, true);
@@ -62,7 +62,7 @@ function onFrames(op, dv, q, len, buf) {
     }
   } else if (op === 0x84) { // INFO
     const id = dv.getUint32(q, true), m = buf[q + 4];
-    S.names.set(id, new TextDecoder().decode(buf.slice(q + 5, q + 5 + m)));
+    S.names.set(id, TD.decode(buf.slice(q + 5, q + 5 + m)));
   } else if (op === 0x83) { // LEAVE
     const n = dv.getUint16(q + 4, true);
     for (let i = 0; i < n; i++) S.players.delete(dv.getUint32(q + 6 + i * 4, true));
@@ -87,7 +87,7 @@ function onFrames(op, dv, q, len, buf) {
     if (cell < 4096 && team < 4) { S.stake[cell] = team; Render.stakeDirty = true; }
   } else if (op === 0xa3) { // G_SONAR
     const from = dv.getUint32(q, true), m = buf[q + 4];
-    const text = new TextDecoder().decode(buf.slice(q + 5, q + 5 + m));
+    const text = TD.decode(buf.slice(q + 5, q + 5 + m));
     const nm = S.names.get(from) || ('#' + from);
     S.chats.set(from, { text, until: performance.now() + 4000 });
     const o = S.players.get(from);
@@ -102,7 +102,7 @@ function onFrames(op, dv, q, len, buf) {
       const id = dv.getUint32(p, true), ore = Number(dv.getBigUint64(p + 4, true));
       const m = buf[p + 12];
       if (p + 13 + m > end) break;
-      S.atlas.push({ id, ore, name: new TextDecoder().decode(buf.slice(p + 13, p + 13 + m)) });
+      S.atlas.push({ id, ore, name: TD.decode(buf.slice(p + 13, p + 13 + m)) });
       p += 13 + m;
     }
     showAtlas();
@@ -127,7 +127,7 @@ function onFrames(op, dv, q, len, buf) {
     Render.stakeDirty = true;
   } else if (op === 0xa6) { // G_FEED
     const type = buf[q], id = dv.getUint32(q + 1, true), m = buf[q + 5];
-    const nm = new TextDecoder().decode(buf.slice(q + 6, q + 6 + m));
+    const nm = TD.decode(buf.slice(q + 6, q + 6 + m));
     if (type === 1) {
       feed(`◈ ${nm} pulled a MYTHIC from the deep`);
       AudioSys.mythic();
@@ -157,12 +157,14 @@ function connect() {
     S.buf = nb;
     const dv = new DataView(S.buf.buffer);
     let p = 0;
-    while (p + 2 <= S.buf.length) {
-      const len = dv.getUint16(p, true);
-      if (!len || p + 2 + len > S.buf.length) break;
-      onFrames(S.buf[p + 2], dv, p + 3, len, S.buf);
-      p += 2 + len;
-    }
+    try {
+      while (p + 2 <= S.buf.length) {
+        const len = dv.getUint16(p, true);
+        if (!len || p + 2 + len > S.buf.length) break;
+        onFrames(S.buf[p + 2], dv, p + 3, len, S.buf);
+        p += 2 + len;
+      }
+    } catch (err) { ws.close(); return; } // corrupt stream: reconnect
     S.buf = S.buf.slice(p);
   };
   ws.onclose = () => {

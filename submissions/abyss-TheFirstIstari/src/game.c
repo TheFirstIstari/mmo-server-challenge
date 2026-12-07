@@ -11,6 +11,7 @@
 #define HP_REGEN 600u // 30 s
 #define CHAT_CD 40u   // 2 s
 #define FEED_CD 100u  // 5 s global throttle
+#define ATLAS_CD 20u  // 1 s (O(n) scan: unthrottled spam stalls the tick)
 
 static uint64_t g_ore[MAX_PLAYERS];
 static uint8_t g_hp[MAX_PLAYERS];
@@ -20,6 +21,7 @@ static uint32_t g_hp_tick[MAX_PLAYERS]; // last HP change tick
 static uint64_t g_mined[MAX_PLAYERS][8]; // recent (cell,epoch) keys
 static uint8_t g_mined_i[MAX_PLAYERS];
 static uint32_t g_chat[MAX_PLAYERS];
+static uint32_t g_atlas[MAX_PLAYERS]; // last ATLAS tick (O(n) scan throttle)
 static uint8_t g_stake[STAKE_CELLS * STAKE_CELLS]; // crew or 0xFF
 static uint8_t g_runs[4096 * 3]; // cached RLE runs (team, count LE)
 static uint16_t g_nruns;
@@ -50,6 +52,7 @@ void game_init(void) {
     memset(g_mined, 0, sizeof g_mined);
     memset(g_mined_i, 0, sizeof g_mined_i);
     memset(g_chat, 0, sizeof g_chat);
+    memset(g_atlas, 0, sizeof g_atlas);
     memset(g_stake, 0xFF, sizeof g_stake);
     g_runs_gen = 0; g_stake_gen = 1; g_nruns = 0; // force rebuild
     for (int i = 0; i < MAX_PLAYERS; i++) g_hp[i] = 3;
@@ -87,9 +90,9 @@ static int stake_cell(float x, float y) {
 static uint8_t crew_of(sim_t *s, uint16_t slot) { return s->flags[slot] & 3; }
 
 void game_on_join(sim_t *s, uint16_t slot, uint32_t tick) {
-    (void)tick;
     g_ore[slot] = 0; g_hp[slot] = 3; g_stun[slot] = 0;
     g_grabbed[slot] = 0; g_hp_tick[slot] = 0; g_chat[slot] = 0;
+    g_atlas[slot] = tick - ATLAS_CD; // first ATLAS always allowed
     g_mined_i[slot] = 0;
     uint8_t crew = (uint8_t)((s->join_ctr - 1) & 3); // join_ctr already bumped
     s->flags[slot] = (uint8_t)(crew | (3 << 2));
@@ -223,6 +226,8 @@ void game_on_ext(sim_t *s, uint16_t slot, uint32_t tick, uint8_t op,
     }
     case C_ATLAS: {
         if (n != 0) break;
+        if (tick - g_atlas[slot] < ATLAS_CD) break;
+        g_atlas[slot] = tick;
         uint16_t top[10];
         int nt = 0;
         for (uint32_t i = 0; i < s->n; i++) {

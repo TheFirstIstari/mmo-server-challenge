@@ -83,7 +83,7 @@ static uint64_t cookie(udp_rx_t *u, const struct sockaddr *a, socklen_t l,
 static int push_ev(udp_rx_t *u, session_t *s, ev_t *e) {
     e->s = s;
     if (likely(ring_push(u->ring, e))) return 1;
-    if (e->kind == EV_ACK) { u->n_drop++; return 1; }
+    if (e->kind == EV_ACK) return 1;
     return 0;
 }
 
@@ -94,7 +94,6 @@ static void kill_session(udp_rx_t *u, session_t *s) {
     if (e && e->s == s) { tab_remove(u, e); u->n_sess--; }
     ev_t ev = {.kind = EV_CLOSE};
     if (!push_ev(u, s, &ev)) { /* tick stalled; leak rather than UAF */ }
-    u->n_kill++;
 }
 static size_t bye_into(uint8_t *reply, uint32_t sess_id) {
     reply[0] = K_BYE;
@@ -172,11 +171,9 @@ size_t udp_on_dgram(udp_rx_t *u, const uint8_t *d, size_t n,
                     const struct sockaddr *addr, socklen_t alen,
                     uint8_t *reply, uint32_t tick_no, uint64_t now_ns) {
     if (n == 0) return 0;
-    u->n_rx++;
     switch (d[0]) {
     case K_HELLO: {
         if (n < HELLO_MIN) return 0;
-        u->n_hello++;
         uint64_t nonce = rd64le(d + 1);
         uint64_t epoch = (now_ns - u->boot_ns) / 10000000000ULL;
         reply[0] = K_CHALLENGE;
@@ -186,7 +183,6 @@ size_t udp_on_dgram(udp_rx_t *u, const uint8_t *d, size_t n,
     }
     case K_CONNECT: {
         if (n < 17) return 0;
-        u->n_conn++;
         uint64_t nonce = rd64le(d + 1), ck = rd64le(d + 9);
         uint64_t epoch = (now_ns - u->boot_ns) / 10000000000ULL;
         if (ck != cookie(u, addr, alen, nonce, epoch) &&
@@ -245,7 +241,6 @@ size_t udp_on_dgram(udp_rx_t *u, const uint8_t *d, size_t n,
             return bye_into(reply, s->id);
         }
         s->last_ns = now_ns;
-        u->n_data++;
         uint32_t ack = rd32le(d + 5);
         uint16_t nrel = rd16le(d + 19);
         size_t p = DATA_HDR;

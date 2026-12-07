@@ -2,23 +2,15 @@
 #include "proto.h"
 #include "util.h"
 
-void buf_init(buf_t *b) { b->p = NULL; b->len = b->cap = 0; b->fixed = 0; }
-void buf_init_fixed(buf_t *b, uint8_t *mem, size_t cap) {
-    b->p = mem; b->len = 0; b->cap = cap; b->fixed = 1;
-}
-void buf_free(buf_t *b) {
-    if (!b->fixed) free(b->p);
-    b->p = NULL; b->len = b->cap = 0;
-}
-int buf_reserve(buf_t *b, size_t extra) {
-    if (b->len + extra <= b->cap) return 0;
-    if (b->fixed) return -1;
+void buf_init(buf_t *b) { b->p = NULL; b->len = b->cap = 0; }
+void buf_free(buf_t *b) { free(b->p); b->p = NULL; b->len = b->cap = 0; }
+static void buf_reserve(buf_t *b, size_t extra) {
+    if (b->len + extra <= b->cap) return;
     size_t cap = b->cap ? b->cap * 2 : 256;
     while (cap < b->len + extra) cap *= 2;
     uint8_t *p = realloc(b->p, cap);
-    if (!p) return -1;
+    if (!p) die("buf oom\n");
     b->p = p; b->cap = cap;
-    return 0;
 }
 size_t frame_begin(buf_t *b, uint8_t op) {
     size_t at = b->len;
@@ -130,21 +122,6 @@ void s_welcome(buf_t *b, uint32_t id, uint32_t tick, float x, float y,
     put_u32(b, id); put_u32(b, tick); put_f32(b, x); put_f32(b, y);
     put_str(b, name, nlen);
     frame_end(b, at);
-}
-size_t s_state_begin(buf_t *b, uint32_t tick) {
-    size_t at = frame_begin(b, S_STATE);
-    put_u32(b, tick);
-    size_t npos = b->len;
-    put_u16(b, 0);
-    (void)at;
-    return npos;
-}
-void s_state_rec(buf_t *b, uint32_t id, float x, float y, uint8_t flags) {
-    put_u32(b, id); put_f32(b, x); put_f32(b, y); put_u8(b, flags);
-}
-void s_state_end(buf_t *b, size_t npos, uint16_t n) {
-    wr16le(b->p + npos, n);
-    frame_end(b, npos - 7); // at = npos - (2 len + 1 op + 4 tick + 2 n)
 }
 size_t s_leave_begin(buf_t *b, uint32_t tick) {
     size_t at = frame_begin(b, S_LEAVE);

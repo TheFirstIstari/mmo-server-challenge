@@ -225,6 +225,10 @@ int main(void) {
     {
         game_on_ext(&g, P[0], 5000, C_ATLAS, NULL, 0);
         CHECK(stage_ops(&sess[0], G_ATLAS) == 1, "atlas frame");
+        game_on_ext(&g, P[0], 5005, C_ATLAS, NULL, 0); // throttled
+        CHECK(stage_ops(&sess[0], G_ATLAS) == 1, "atlas rate");
+        game_on_ext(&g, P[0], 5021, C_ATLAS, NULL, 0); // cooldown over
+        CHECK(stage_ops(&sess[0], G_ATLAS) == 2, "atlas again");
         // richest first: parse
         uint8_t *b = sess[0].stage.p;
         size_t p = 0;

@@ -62,8 +62,6 @@ typedef struct {
     ring_t *ring;
     uint8_t port_idx; // set by net.c after creation
     uint64_t secret, boot_ns;
-    // stats (RX-thread only):
-    uint64_t n_rx, n_hello, n_conn, n_data, n_kill, n_drop;
 } udp_rx_t;
 
 udp_rx_t *udp_rx_new(ring_t *ring, uint64_t secret, uint64_t boot_ns);
