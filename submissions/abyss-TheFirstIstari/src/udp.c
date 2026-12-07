@@ -305,6 +305,8 @@ void udp_sweep(udp_rx_t *u, uint32_t tick_no, uint64_t now_ns,
 
 // ---- TX side ----
 
+static atomic_ullong st_blobm;
+uint64_t udp_stat_blobm(void) { return atomic_load(&st_blobm); }
 void *sess_alloc_blob(session_t *s, size_t n) {
     (void)n;
     if (s->blobs) {
@@ -313,6 +315,7 @@ void *sess_alloc_blob(session_t *s, size_t n) {
         s->blobs_n--;
         return p;
     }
+    atomic_fetch_add(&st_blobm, 1);
     return malloc(REL_MAX + 64);
 }
 void sess_free_blob(session_t *s, void *p) {

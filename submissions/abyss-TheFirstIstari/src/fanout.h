@@ -22,3 +22,5 @@ uint64_t fan_w_drops(fan_w_t *w);
 uint64_t fan_w_tscan(fan_w_t *w);
 uint64_t fan_w_tpack(fan_w_t *w);
 uint64_t fan_w_tsend(fan_w_t *w);
+uint64_t fan_w_content(fan_w_t *w);
+uint64_t fan_w_grows(fan_w_t *w);

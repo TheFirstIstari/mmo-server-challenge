@@ -21,7 +21,26 @@ static uint64_t g_mined[MAX_PLAYERS][8]; // recent (cell,epoch) keys
 static uint8_t g_mined_i[MAX_PLAYERS];
 static uint32_t g_chat[MAX_PLAYERS];
 static uint8_t g_stake[STAKE_CELLS * STAKE_CELLS]; // crew or 0xFF
+static uint8_t g_runs[4096 * 3]; // cached RLE runs (team, count LE)
+static uint16_t g_nruns;
+static uint64_t g_runs_gen, g_stake_gen;
 static uint32_t g_feed_tick;
+
+static void stake_rebuild(void) {
+    uint8_t run_t = g_stake[0];
+    uint32_t run_n = 1, w = 0;
+    for (int i = 1; i <= 64 * 64; i++) {
+        int last = (i == 64 * 64);
+        uint8_t t = last ? (uint8_t)(run_t ^ 1) : g_stake[i];
+        if (!last && t == run_t && run_n < 0xFFFF) { run_n++; continue; }
+        g_runs[w++] = run_t;
+        g_runs[w++] = (uint8_t)(run_n & 0xFF);
+        g_runs[w++] = (uint8_t)(run_n >> 8);
+        run_t = t; run_n = 1;
+    }
+    g_nruns = (uint16_t)(w / 3);
+    g_runs_gen = g_stake_gen;
+}
 
 void game_init(void) {
     memset(g_ore, 0, sizeof g_ore);
@@ -32,6 +51,7 @@ void game_init(void) {
     memset(g_mined_i, 0, sizeof g_mined_i);
     memset(g_chat, 0, sizeof g_chat);
     memset(g_stake, 0xFF, sizeof g_stake);
+    g_runs_gen = 0; g_stake_gen = 1; g_nruns = 0; // force rebuild
     for (int i = 0; i < MAX_PLAYERS; i++) g_hp[i] = 3;
     g_feed_tick = 0;
 }
@@ -73,34 +93,18 @@ void game_on_join(sim_t *s, uint16_t slot, uint32_t tick) {
     g_mined_i[slot] = 0;
     uint8_t crew = (uint8_t)((s->join_ctr - 1) & 3); // join_ctr already bumped
     s->flags[slot] = (uint8_t)(crew | (3 << 2));
-    // G_CREW + RLE stake snapshot in <=1200 B frames (fan-out packs whole
+    if (g_runs_gen != g_stake_gen) stake_rebuild();
+    // G_CREW frames from cached runs (<=1200 B each: fan-out packs whole
     // frames into <=1300 B messages, so no single frame may exceed REL_MAX).
     buf_t *b = &s->sess[slot]->stage;
-    uint8_t run_t = g_stake[0];
-    uint32_t run_n = 1;
-    uint8_t chunk[400 * 3];
-    size_t chunk_at = 0;
-    uint16_t chunk_runs = 0;
-    for (int i = 1; i <= 64 * 64; i++) {
-        int last = (i == 64 * 64);
-        uint8_t t = last ? (uint8_t)(run_t ^ 1) : g_stake[i];
-        if (!last && t == run_t && run_n < 0xFFFF) {
-            run_n++;
-            continue;
-        }
-        chunk[chunk_at++] = run_t;
-        chunk[chunk_at++] = (uint8_t)(run_n & 0xFF);
-        chunk[chunk_at++] = (uint8_t)(run_n >> 8);
-        chunk_runs++;
-        run_t = t; run_n = 1;
-        if (chunk_runs == 400 || last) {
-            size_t at = frame_begin(b, G_CREW);
-            put_u8(b, crew);
-            put_u16(b, chunk_runs);
-            put_bytes(b, chunk, chunk_at);
-            frame_end(b, at);
-            chunk_runs = 0; chunk_at = 0;
-        }
+    for (uint16_t r = 0; r < g_nruns;) {
+        uint16_t m = g_nruns - r > 400 ? 400 : g_nruns - r;
+        size_t at = frame_begin(b, G_CREW);
+        put_u8(b, crew);
+        put_u16(b, m);
+        put_bytes(b, g_runs + (size_t)r * 3, (size_t)m * 3);
+        frame_end(b, at);
+        r += m;
     }
 }
 
@@ -201,6 +205,7 @@ void game_on_ext(sim_t *s, uint16_t slot, uint32_t tick, uint8_t op,
         if (g_stake[cell] != crew && g_ore[slot] >= STAKE_COST) {
             g_ore[slot] -= STAKE_COST;
             g_stake[cell] = crew;
+            g_stake_gen++;
             for (uint32_t i = 0; i < s->vis_n[slot]; i++) {
                 uint16_t q = s->vis[slot][i].slot;
                 if (!s->alive[q] || s->ids[q] != s->vis[slot][i].id) continue;

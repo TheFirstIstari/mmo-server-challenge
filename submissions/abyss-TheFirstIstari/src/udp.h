@@ -85,5 +85,6 @@ void sess_free_blob(session_t *s, void *p);
 int sess_queue_rel(session_t *s, const uint8_t *frames, size_t n, uint32_t tick);
 void sess_ack(session_t *s, uint32_t ack); // pop seq<ack, recycle bodies
 void sess_free_all(session_t *s);         // free TX + OOO state (not session)
+uint64_t udp_stat_blobm(void);            // blob mallocs (freelist misses)
 size_t data_hdr(uint8_t *out, uint32_t session, uint32_t ack, uint32_t tick,
                 uint32_t rel_next, uint8_t seg, uint8_t nseg); // returns 21

@@ -93,7 +93,7 @@ struct fan_w {
         uint8_t nseg[BATCH];
         int n;
     } b[16];
-    uint64_t bytes, dgrams, viewers, drops, t_scan, t_pack, t_send;
+    uint64_t bytes, dgrams, viewers, drops, t_scan, t_pack, t_send, content, grows;
 };
 
 fan_w_t *fan_w_new(void) {
@@ -120,6 +120,8 @@ uint64_t fan_w_drops(fan_w_t *w) { return w->drops; }
 uint64_t fan_w_tscan(fan_w_t *w) { return w->t_scan; }
 uint64_t fan_w_tpack(fan_w_t *w) { return w->t_pack; }
 uint64_t fan_w_tsend(fan_w_t *w) { return w->t_send; }
+uint64_t fan_w_content(fan_w_t *w) { return w->content; }
+uint64_t fan_w_grows(fan_w_t *w) { return w->grows; }
 static int stats_on(void) {
     static int st = -1;
     if (st < 0) st = getenv("STATS") ? 1 : 0;
@@ -137,11 +139,12 @@ static int stats_on(void) {
 } while (0)
 
 // Append one enter to the visible set (realloc-rare).
-static void vis_add(sim_t *s, uint16_t v, uint16_t q) {
+static void vis_add(fan_w_t *w, sim_t *s, uint16_t v, uint16_t q) {
     if (s->vis_n[v] == s->vis_cap[v]) {
         uint32_t nc = s->vis_cap[v] ? (uint32_t)s->vis_cap[v] * 2 : 16;
         if (nc > 65535) nc = 65535; // vis_n < N <= 65535 always fits
         visent_t *p = realloc(s->vis[v], (size_t)nc * sizeof *p);
+        w->grows++;
         if (!p) die("vis oom\n");
         s->vis[v] = p;
         s->vis_cap[v] = (uint16_t)nc;
@@ -169,7 +172,7 @@ static inline void scan_candidate(scan_ctx_t *c, uint16_t q, float x, float y) {
     w->stamp[q] = w->tag;
     PUSH(w->recs, w->recs_cap, c->nrec, q);
     PUSH(w->infos, w->infos_cap, c->ninfo, q);
-    vis_add(c->s, c->v, q);
+    vis_add(c->w, c->s, c->v, q);
 }
 
 static void scan_circle(scan_ctx_t *c, float R) {
@@ -234,6 +237,7 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
                         uint32_t nc = s->vis_cap[v] ? (uint32_t)s->vis_cap[v] * 2 : 16;
                         if (nc > 65535) nc = 65535;
                         visent_t *p = realloc(s->vis[v], (size_t)nc * sizeof *p);
+                        w->grows++;
                         if (!p) die("vis oom\n");
                         s->vis[v] = vis = p;
                         s->vis_cap[v] = (uint16_t)nc;
@@ -397,8 +401,12 @@ packed:;
     // closes the tick at TICK_END, so sorting by size would turn records
     // into misses). GSO pads all-but-last to the max instead.
     uint16_t first = 0;
-    for (int i = 0; i < nd; i++)
+    size_t content = 0;
+    for (int i = 0; i < nd; i++) {
         if (w->slot_len[i] > first) first = w->slot_len[i];
+        content += w->slot_len[i];
+    }
+    w->content += content;
     size_t total = 0;
     for (int i = 0; i < nd; i++)
         total += (i < nd - 1) ? first : w->slot_len[i];
