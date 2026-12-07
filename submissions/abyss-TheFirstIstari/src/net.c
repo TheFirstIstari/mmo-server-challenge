@@ -1,7 +1,7 @@
 // Network + threads. Linux-only (epoll, recvmmsg, timer cadence).
 #include "net.h"
 #include "fanout.h"
-#include "util.h"
+#include "game.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -141,16 +141,17 @@ static void apply_ev(net_t *n, ev_t *e, uint32_t tick) {
             float hx, hy;
             sim_hotspot(s, tick, &hx, &hy);
             s_hotspot(&sess->stage, tick, hx, hy, HOTSPOT_RADIUS);
-            break;
+            game_on_join(s, slot, tick);
         }
         if (slot == SLOT_NONE) break;
         if (m->op == C_MOVE) {
             sim_move(s, slot, m->seq, m->dx, m->dy);
         } else if (m->op == C_USE) {
             uint16_t o; uint64_t b;
-            if (sim_use(s, slot, tick, &o, &b))
+            if (sim_use(s, slot, tick, &o, &b)) {
                 s_result(&sess->stage, m->seq, o, b);
-            else
+                game_on_harvest(s, slot, tick, m->seq, o);
+            } else
                 s_reject(&sess->stage, C_USE, R_TOO_SOON);
         } else if (m->op == C_LAYER) {
             if (m->layer != s->layers[slot]) // open map: only layer 0
@@ -159,7 +160,9 @@ static void apply_ev(net_t *n, ev_t *e, uint32_t tick) {
         break;
     }
     case EV_EXT:
-        free(e->ext.p); // M3: game handlers
+        if (sess->slot != SLOT_NONE && !atomic_load(&sess->dead))
+            game_on_ext(s, sess->slot, tick, (uint8_t)e->aux, e->ext.p, e->ext.n);
+        free(e->ext.p);
         break;
     case EV_ACK:
         sess_ack(sess, e->aux);
@@ -222,6 +225,7 @@ int net_run(cfg_t *cfg) {
     static sim_t sim;
     n.sim = &sim;
     sim_init(&sim, cfg->seed, cfg->rng_seed);
+    game_init();
     fan_init();
 
     n.fds = malloc(NPORTS * sizeof *n.fds);
@@ -294,6 +298,7 @@ int net_run(cfg_t *cfg) {
                 if (sim.alive[i]) s_hotspot(&sim.sess[i]->stage, tick, hx, hy, HOTSPOT_RADIUS);
         }
         sim_step(&sim);
+        game_tick(&sim, tick);
         fan_build(&sim);
         uint64_t t2 = now_ns();
         for (int i = 0; i < n.n_rx; i++)
