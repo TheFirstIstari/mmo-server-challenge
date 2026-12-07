@@ -480,6 +480,7 @@ packed:;
     m->h.msg_iovlen = 1;
 #ifdef __linux__
     if (nd > 1) { // GSO: equal segments of `first`, last may be short
+        w->arena_n = (w->arena_n + 7) & ~(size_t)7; // cmsghdr needs 8-alignment
         uint8_t *cb = w->arena + w->arena_n;
         w->arena_n += CMSG_SPACE(sizeof(uint16_t));
         m->h.msg_control = cb;
@@ -488,7 +489,7 @@ packed:;
         c->cmsg_level = SOL_UDP;
         c->cmsg_type = UDP_SEGMENT;
         c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
-        *(uint16_t *)CMSG_DATA(c) = first;
+        memcpy(CMSG_DATA(c), &first, sizeof first);
     }
 #endif
     w->bytes += off;

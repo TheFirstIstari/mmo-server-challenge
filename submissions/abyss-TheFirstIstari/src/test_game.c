@@ -24,12 +24,16 @@ static void setup(int n) {
         sess[i].slot = SLOT_NONE;
         buf_init(&sess[i].stage);
         float x, y; uint32_t id;
-        char nm[8];
+        char nm[16];
         snprintf(nm, sizeof nm, "p%d", i);
         P[i] = sim_add(&g, &sess[i], nm, &x, &y, &id);
         game_on_join(&g, P[i], 0);
         sess[i].stage.len = 0; // drop join frames
     }
+}
+static void teardown(int n) {
+    for (int i = 0; i < n; i++) buf_free(&sess[i].stage);
+    sim_free(&g);
 }
 // count frames with op in stage; also enforces REL_MAX invariant
 static int stage_ops(session_t *s, uint8_t op) {
@@ -142,6 +146,7 @@ int main(void) {
         }
     }
     // siphon: steal, HP, cooldown, knockout, guards
+    teardown(4);
     setup(4);
     g.xs[P[0]] = 5000; g.ys[P[0]] = 5000;   // crew 0 attacker
     g.xs[P[1]] = 5020; g.ys[P[1]] = 5020;   // crew 1 victim (d=28)
@@ -252,8 +257,7 @@ int main(void) {
     }
     // global frame-size invariant over all stages
     for (int i = 0; i < 8; i++) stage_ops(&sess[i], 0xFF);
-    for (int i = 0; i < 8; i++) buf_free(&sess[i].stage);
-    sim_free(&g);
+    teardown(8);
     if (!fails) printf("test_game: all ok\n");
     return fails != 0;
 }

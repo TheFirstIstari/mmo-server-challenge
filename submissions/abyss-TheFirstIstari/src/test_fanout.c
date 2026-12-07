@@ -186,7 +186,7 @@ int main(void) {
         if (t == 5) { // 3 KB reliable storm -> multi-datagram snapshot
             buf_t f; buf_init(&f);
             for (int i = 0; i < 100; i++) {
-                char nm[8];
+                char nm[16];
                 snprintf(nm, sizeof nm, "X%d", i);
                 s_info(&f, 1000 + i, nm, strlen(nm));
             }

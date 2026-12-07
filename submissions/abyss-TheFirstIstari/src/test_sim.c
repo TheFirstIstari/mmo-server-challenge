@@ -87,6 +87,7 @@ int main(void) {
             double z = (cnt[i] - e) / sqrt(e * (1 - pr));
             if (fabs(z) > 5.0) CHECK(0, "outcome %d z=%.2f", i, z);
         }
+        sim_free(&s);
     }
     // hotspot vectors (independent Python splitmix+f64 reference)
     {
@@ -120,7 +121,7 @@ int main(void) {
         uint32_t ids[600];
         for (int i = 0; i < 600; i++) {
             float x, y; uint32_t id;
-            char nm[8];
+            char nm[16];
             snprintf(nm, sizeof nm, "n%d", i);
             uint16_t p = sim_add(&s, &fake, i == 7 ? "" : nm, &x, &y, &id);
             CHECK(p != SLOT_NONE && x >= 0 && x <= 10000 && y >= 0 && y <= 10000, "spawn %d", i);
