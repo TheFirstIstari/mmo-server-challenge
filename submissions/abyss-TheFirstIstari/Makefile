@@ -13,10 +13,12 @@ all: bin/abyss-server
 bin/abyss-server: $(SRC) | bin
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
 
-build/test_%: src/test_%.c src/proto.c src/util.c | build
+LIB = src/proto.c src/util.c src/udp.c src/sim.c
+
+build/test_%: src/test_%.c $(LIB) | build
 	$(CC) $(CSTD) -g -O1 -Wall -Wextra -Werror -o $@ $^ $(LDFLAGS)
 
-build/test_%-san: src/test_%.c src/proto.c src/util.c | build
+build/test_%-san: src/test_%.c $(LIB) | build
 	$(CC) $(CSTD) -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ $^ $(LDFLAGS)
 
 test: $(TESTS)

@@ -1,0 +1,158 @@
+// Simulation core.
+#include "sim.h"
+#include "util.h"
+#include <math.h>
+
+static const uint64_t R_[6] = {1, 5, 25, 100, 1000, 10000};
+static const uint32_t C_[6] = {600, 850, 950, 990, 999, 1000};
+
+void sim_init(sim_t *s, uint64_t seed, uint64_t rng_seed) {
+    memset(s, 0, sizeof *s);
+    s->seed = seed;
+    s->rng.s = rng_seed;
+    s->hrng.s = seed;
+    s->hk = (uint64_t)-1;
+    s->next_id = 1;
+}
+void sim_free(sim_t *s) {
+    for (uint32_t i = 0; i < s->cap; i++) free(s->vis[i]);
+    free(s->alive); free(s->ids); free(s->xs); free(s->ys);
+    free(s->dxs); free(s->dys); free(s->move_seq); free(s->flags);
+    free(s->layers); free(s->use_last); free(s->use_total); free(s->names);
+    free(s->sess); free(s->vis); free(s->vis_n); free(s->vis_cap);
+    free(s->free);
+    memset(s, 0, sizeof *s);
+}
+static int sim_grow(sim_t *s) {
+    uint32_t ncap = s->cap ? (uint32_t)s->cap * 2 : 256;
+    if (ncap > MAX_PLAYERS) ncap = MAX_PLAYERS;
+    uint16_t cap = (uint16_t)ncap;
+#define G(f, t) do { t *p = realloc(s->f, (size_t)cap * sizeof *p); \
+    if (!p) { return 0; } s->f = p; } while (0)
+    G(alive, uint8_t); G(ids, uint32_t);
+    G(xs, float); G(ys, float); G(dxs, float); G(dys, float);
+    G(move_seq, uint32_t); G(flags, uint8_t); G(layers, uint8_t);
+    G(use_last, int32_t); G(use_total, uint64_t);
+    { char *p = realloc(s->names, (size_t)cap * 17); if (!p) { return 0; } s->names = p; }
+    G(sess, session_t *); G(vis, uint16_t *);
+    G(vis_n, uint16_t); G(vis_cap, uint16_t);
+#undef G
+    memset(s->alive + s->cap, 0, cap - s->cap);
+    memset(s->vis + s->cap, 0, (size_t)(cap - s->cap) * sizeof(uint16_t *));
+    s->cap = cap;
+    return 1;
+}
+uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y,
+                 uint32_t *id) {
+    uint16_t slot;
+    if (s->nfree) {
+        slot = s->free[--s->nfree];
+    } else {
+        if (s->n == s->cap && !sim_grow(s)) return SLOT_NONE;
+        if (s->n == MAX_PLAYERS) return SLOT_NONE;
+        slot = s->n++;
+    }
+    uint32_t nid = s->next_id++;
+    if (nid == 0) nid = s->next_id++; // ids non-zero
+    s->alive[slot] = 1;
+    s->ids[slot] = nid;
+    s->xs[slot] = (float)(rng_f64(&s->rng) * 10000.0);
+    s->ys[slot] = (float)(rng_f64(&s->rng) * 10000.0);
+    s->dxs[slot] = s->dys[slot] = 0;
+    s->move_seq[slot] = 0;
+    s->flags[slot] = 0;
+    s->layers[slot] = 0;
+    s->use_last[slot] = -1000000;
+    s->use_total[slot] = 0;
+    if (name && name[0])
+        memcpy(s->names + (size_t)slot * 17, name, strlen(name) + 1);
+    else
+        snprintf(s->names + (size_t)slot * 17, 17, "Player%u", nid);
+    s->sess[slot] = sess;
+    s->vis_n[slot] = 0;
+    if (!s->vis[slot]) { // (reused slots keep a freed NULL; see remove)
+        s->vis[slot] = malloc(16 * sizeof(uint16_t));
+        s->vis_cap[slot] = s->vis[slot] ? 16 : 0;
+    }
+    sess->slot = slot;
+    s->join_ctr++;
+    *x = s->xs[slot]; *y = s->ys[slot]; *id = nid;
+    return slot;
+}
+void sim_remove(sim_t *s, uint16_t slot) {
+    if (!s->alive[slot]) return;
+    s->alive[slot] = 0;
+    free(s->vis[slot]);
+    s->vis[slot] = NULL; s->vis_n[slot] = s->vis_cap[slot] = 0;
+    if (s->sess[slot]) s->sess[slot]->slot = SLOT_NONE;
+    s->sess[slot] = NULL;
+    if (s->nfree == s->freecap) {
+        uint16_t cap = s->freecap ? s->freecap * 2 : 256;
+        uint16_t *p = realloc(s->free, (size_t)cap * sizeof *p);
+        if (!p) return; // leak slot; tick continues (OOM path)
+        s->free = p; s->freecap = cap;
+    }
+    s->free[s->nfree++] = slot;
+}
+void sim_move(sim_t *s, uint16_t slot, uint32_t seq, float dx, float dy) {
+    s->dxs[slot] = dx; s->dys[slot] = dy;
+    s->move_seq[slot] = seq;
+}
+int sim_use(sim_t *s, uint16_t slot, uint32_t tick, uint16_t *outcome,
+            uint64_t *balance) {
+    if ((int32_t)(tick - (uint32_t)s->use_last[slot]) < USE_COOLDOWN) return 0;
+    s->use_last[slot] = (int32_t)tick;
+    uint32_t r = rng_below(&s->rng, 1000);
+    uint16_t i = 0;
+    while (r >= C_[i]) i++;
+    s->use_total[slot] += R_[i];
+    *outcome = i;
+    *balance = s->use_total[slot];
+    return 1;
+}
+void sim_step(sim_t *s) {
+    for (uint32_t i = 0; i < s->n; i++) {
+        if (!s->alive[i]) continue;
+        float dx = s->dxs[i], dy = s->dys[i];
+        if (dx == 0 && dy == 0) continue;
+        float len = sqrtf(dx * dx + dy * dy);
+        if (!isfinite(len) || !(len > 1e-6f)) { // stop: tiny or non-finite
+            s->dxs[i] = s->dys[i] = 0;
+            continue;
+        }
+        float nx = s->xs[i] + 5.0f * (dx / len);
+        float ny = s->ys[i] + 5.0f * (dy / len);
+        s->xs[i] = nx < 0 ? 0 : nx > WORLD_SIZE ? WORLD_SIZE : nx;
+        s->ys[i] = ny < 0 ? 0 : ny > WORLD_SIZE ? WORLD_SIZE : ny;
+    }
+}
+// splitmix draw + reflection, f64 exactly per spec
+static double hdraw(rng_t *r) { return rng_f64(r); }
+static double reflect(double c) {
+    double t = fmod(c - 500.0, 18000.0);
+    if (t < 0) t += 18000.0;
+    if (t > 9000.0) t = 18000.0 - t;
+    return 500.0 + t;
+}
+static void hotspot_advance(sim_t *s, uint64_t k) {
+    if (s->hk == (uint64_t)-1) {
+        double u = hdraw(&s->hrng), v = hdraw(&s->hrng);
+        s->hx = 500.0 + 9000.0 * u;
+        s->hy = 500.0 + 9000.0 * v;
+        s->hk = 0;
+    }
+    while (s->hk < k) {
+        double a = 2.0 * 3.141592653589793 * hdraw(&s->hrng);
+        s->hx = reflect(s->hx + cos(a) * 3000.0);
+        s->hy = reflect(s->hy + sin(a) * 3000.0);
+        s->hk++;
+    }
+}
+void sim_hotspot(sim_t *s, uint32_t tick, float *x, float *y) {
+    hotspot_advance(s, tick / HOTSPOT_EVERY);
+    *x = (float)s->hx; *y = (float)s->hy;
+}
+void sim_hotspot_d(sim_t *s, uint32_t tick, double *x, double *y) {
+    hotspot_advance(s, tick / HOTSPOT_EVERY);
+    *x = s->hx; *y = s->hy;
+}

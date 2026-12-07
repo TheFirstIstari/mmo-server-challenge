@@ -1,0 +1,53 @@
+// Simulation: players, f32-exact movement, USE rolls, hotspot path, spawns.
+// Open map: no terrain. Tick-thread only (fan-out reads positions/ids).
+#pragma once
+#include "udp.h"
+#include "util.h"
+
+#define WORLD_SIZE 10000.0f
+#define USE_COOLDOWN 20
+#define HOTSPOT_EVERY 1200
+#define HOTSPOT_RADIUS 200.0f
+#define MAX_PLAYERS 65535
+
+typedef struct {
+    // hot SoA, indexed by slot
+    uint8_t *alive;
+    uint32_t *ids;
+    float *xs, *ys, *dxs, *dys;
+    uint32_t *move_seq;
+    uint8_t *flags, *layers;
+    int32_t *use_last;   // tick of last accepted USE
+    uint64_t *use_total; // USE-only ledger
+    char *names;         // 17 bytes each
+    session_t **sess;
+    // visible sets (fan-out owned, allocated here)
+    uint16_t **vis;
+    uint16_t *vis_n, *vis_cap;
+    // slots
+    uint16_t *free;
+    uint16_t n, cap, nfree, freecap;
+    uint32_t next_id;
+    uint32_t join_ctr;
+    // rng + hotspot
+    rng_t rng;
+    rng_t hrng;
+    double hx, hy;
+    uint64_t hk; // current period, -1 = uninit
+    uint64_t seed;
+} sim_t;
+
+void sim_init(sim_t *s, uint64_t seed, uint64_t rng_seed);
+void sim_free(sim_t *s);
+// Add player; name = cleaned ("" = pick "Player<id>"). Outputs spawn + id.
+uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y,
+                 uint32_t *id);
+void sim_remove(sim_t *s, uint16_t slot);
+void sim_move(sim_t *s, uint16_t slot, uint32_t seq, float dx, float dy);
+// 1 = answered (outcome, balance), 0 = too soon (REJECT 15).
+int sim_use(sim_t *s, uint16_t slot, uint32_t tick, uint16_t *outcome,
+            uint64_t *balance);
+void sim_step(sim_t *s); // move everyone exactly 5u/tick
+// Hotspot for tick (advances path as needed). x/y f32 for the wire.
+void sim_hotspot(sim_t *s, uint32_t tick, float *x, float *y);
+void sim_hotspot_d(sim_t *s, uint32_t tick, double *x, double *y); // exact

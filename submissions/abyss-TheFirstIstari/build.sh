@@ -4,4 +4,4 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p bin
 cc -std=gnu11 -O3 -march=native -flto -ffp-contract=off -Wall -Wextra -Werror \
-  -o bin/abyss-server src/main.c src/proto.c src/util.c -pthread -lm
+  -o bin/abyss-server src/main.c src/proto.c src/util.c src/udp.c src/sim.c -pthread -lm
