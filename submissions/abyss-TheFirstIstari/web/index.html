@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>ABYSS — night ocean MMO</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #010409; overflow: hidden; }
+  #c { width: 100vw; height: 100vh; display: block; }
+  #hud { position: fixed; top: 8px; left: 10px; color: #9fd8ff; font: 13px monospace; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">connecting…</div>
+<script>
+// M1 minimal client: core only (WASD + T). WebGL + game UI land in M3.
+const cv = document.getElementById('c'), ctx = cv.getContext('2d'), hud = document.getElementById('hud');
+function fit() { cv.width = innerWidth; cv.height = innerHeight; }
+addEventListener('resize', fit); fit();
+const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+ws.binaryType = 'arraybuffer';
+let me = { x: 5000, y: 5000 }, others = new Map(), names = new Map(), tick = 0, useSeq = 0, moveSeq = 0;
+let keys = {}, dir = { x: 0, y: 0 };
+function send(op, payload) {
+  const b = new Uint8Array(3 + payload.length);
+  const dv = new DataView(b.buffer);
+  dv.setUint16(0, 1 + payload.length, true); b[2] = op; b.set(payload, 3);
+  ws.send(b);
+}
+function sendMove() {
+  const b = new Uint8Array(12), dv = new DataView(b.buffer);
+  dv.setUint32(0, ++moveSeq, true); dv.setFloat32(4, dir.x, true); dv.setFloat32(8, dir.y, true);
+  send(0x02, b);
+}
+function sendUse() {
+  const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, ++useSeq, true);
+  send(0x03, b);
+}
+addEventListener('keydown', e => {
+  if (e.key === 't' || e.key === 'T') return sendUse();
+  keys[e.key.toLowerCase()] = true; upd();
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; upd(); });
+function upd() {
+  const x = (keys['d'] ? 1 : 0) - (keys['a'] ? 1 : 0), y = (keys['s'] ? 1 : 0) - (keys['w'] ? 1 : 0);
+  if (x !== dir.x || y !== dir.y) { dir = { x, y }; if (ws.readyState === 1) sendMove(); }
+}
+let buf = new Uint8Array(0);
+ws.onopen = () => {
+  const name = 'Diver' + (Math.random() * 999 | 0), nb = new TextEncoder().encode(name);
+  send(0x01, new Uint8Array([nb.length, ...nb]));
+  hud.textContent = 'diving…';
+};
+ws.onmessage = ev => {
+  const add = new Uint8Array(ev.data), nb = new Uint8Array(buf.length + add.length);
+  nb.set(buf); nb.set(add, buf.length); buf = nb;
+  const dv = new DataView(buf.buffer);
+  let p = 0;
+  while (p + 2 <= buf.length) {
+    const len = dv.getUint16(p, true);
+    if (!len || p + 2 + len > buf.length) break;
+    const op = buf[p + 2], q = p + 3;
+    if (op === 0x87) { // TICK_END
+      tick = dv.getUint32(q, true); me = { x: dv.getFloat32(q + 8, true), y: dv.getFloat32(q + 12, true) };
+    } else if (op === 0x82) { // STATE
+      const n = dv.getUint16(q + 4, true);
+      for (let i = 0; i < n; i++) {
+        const o = q + 6 + i * 13;
+        others.set(dv.getUint32(o, true), { x: dv.getFloat32(o + 4, true), y: dv.getFloat32(o + 8, true) });
+      }
+    } else if (op === 0x84) { // INFO
+      const id = dv.getUint32(q, true), m = buf[q + 4];
+      names.set(id, new TextDecoder().decode(buf.slice(q + 5, q + 5 + m)));
+    } else if (op === 0x83) { // LEAVE
+      const n = dv.getUint16(q + 4, true);
+      for (let i = 0; i < n; i++) others.delete(dv.getUint32(q + 6 + i * 4, true));
+    } else if (op === 0x81) { me = { x: dv.getFloat32(q + 8, true), y: dv.getFloat32(q + 12, true) }; }
+    p += 2 + len;
+  }
+  buf = buf.slice(p);
+  hud.textContent = `tick ${tick} · (${me.x | 0}, ${me.y | 0}) · ${others.size} nearby · WASD T`;
+};
+function draw() {
+  ctx.fillStyle = '#010409'; ctx.fillRect(0, 0, cv.width, cv.height);
+  const s = 2, ox = cv.width / 2 - me.x * s, oy = cv.height / 2 - me.y * s;
+  ctx.fillStyle = '#123';
+  for (const [, o] of others) { ctx.fillRect(ox + o.x * s - 2, oy + o.y * s - 2, 4, 4); }
+  ctx.fillStyle = '#9fd8ff'; ctx.fillRect(cv.width / 2 - 3, cv.height / 2 - 3, 6, 6);
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>

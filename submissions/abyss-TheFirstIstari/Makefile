@@ -1,0 +1,31 @@
+CC ?= cc
+CSTD = -std=gnu11
+WARN = -Wall -Wextra -Werror -Wno-unused-parameter
+OPT = -O3 -march=native -flto -ffp-contract=off
+CFLAGS ?= $(CSTD) $(WARN) $(OPT)
+LDFLAGS = -pthread -lm
+
+SRC = $(filter-out src/test_%.c,$(wildcard src/*.c))
+TESTS = $(patsubst src/test_%.c,build/test_%,$(wildcard src/test_*.c))
+
+all: bin/abyss-server
+
+bin/abyss-server: $(SRC) | bin
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
+
+build/test_%: src/test_%.c src/proto.c src/util.c | build
+	$(CC) $(CSTD) -g -O1 -Wall -Wextra -Werror -o $@ $^ $(LDFLAGS)
+
+build/test_%-san: src/test_%.c src/proto.c src/util.c | build
+	$(CC) $(CSTD) -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ $^ $(LDFLAGS)
+
+test: $(TESTS)
+	for t in $(TESTS); do ./$$t || exit 1; done
+
+bin build:
+	mkdir -p $@
+
+clean:
+	rm -rf bin build
+
+.PHONY: all test clean
