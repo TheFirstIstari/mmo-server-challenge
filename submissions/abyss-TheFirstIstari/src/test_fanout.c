@@ -23,7 +23,7 @@ typedef struct {
     uint32_t leaves[512]; int nleave;
     struct { uint32_t id; float x, y; } recs[2048]; int nrec;
     uint32_t rec_tick;
-    int has_te, te_ok;
+    int has_te, te_ok, te_seg;
 } snap_t;
 
 static int info_cb(uint8_t op, const uint8_t *pl, size_t n, void *ctx) {
@@ -105,6 +105,7 @@ static int drain_cli(int sock, snap_t *s, uint32_t tick, float vx, float vy) {
                     rd_f32(&r, &y) && rd_u8(&r, &f) && rd_u8(&r, &l) && rd_done(&r)) {
                     s->has_te = 1;
                     s->te_ok = (tt == tick && x == vx && y == vy);
+                    s->te_seg = seg;
                 }
             }
             p += 2 + fl;
@@ -113,6 +114,8 @@ static int drain_cli(int sock, snap_t *s, uint32_t tick, float vx, float vy) {
     }
     for (int i = 0; i < s->nseg && i < 64; i++)
         if (!s->segs[i]) CHECK(0, "seg %d missing (nseg %d)", i, s->nseg);
+    if (s->has_te && s->te_seg != s->nseg - 1)
+        CHECK(0, "TICK_END in seg %d of %d (must be last)", s->te_seg, s->nseg);
     return nd;
 }
 

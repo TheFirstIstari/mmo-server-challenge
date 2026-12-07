@@ -33,7 +33,7 @@ const Render = {
         col+=vec3(.10,.16,.24)*glint*2.+vec3(.02,.04,.07)*streak;
         float vd=distance(world,u_vent.xy);
         float glow=exp(-vd/max(u_vent.z,1.))*(.75+.25*sin(u_time*2.2));
-        col+=vec3(.95,.42,.15)*glow*.9+vec3(.2,.9,.8)*exp(-vd/40.)*(.5+.5*sin(u_time*3.1));
+        col+=vec3(.95,.42,.15)*glow*.45+vec3(.2,.9,.8)*exp(-vd/70.)*(.3+.3*sin(u_time*3.1));
         col+=(hash(v*u_res+u_time)-.5)*.035;
         col*=1.-.55*pow(distance(v,vec2(.5))*1.4,2.);
         gl_FragColor=vec4(col,1.);}`);
@@ -54,7 +54,7 @@ const Render = {
       varying vec4 v_col;varying vec2 v_p;
       void main(){vec2 w=c+p*sz;gl_Position=vec4((w-u_cam)*u_zoom/u_res*2.,0.,1.);v_col=col;v_p=p;}`,
       `precision mediump float;varying vec4 v_col;varying vec2 v_p;
-      void main(){if(dot(v_p,v_p)>.25)discard;gl_FragColor=v_col;}`);
+      void main(){float d=length(v_p)*2.;if(d>1.)discard;float f=(1.-d);gl_FragColor=vec4(v_col.rgb,v_col.a*f*f);}`);
     this.pts = this.prog(
       `attribute vec2 c;attribute float sz;attribute vec4 col;
       uniform vec2 u_cam;uniform vec2 u_res;uniform float u_zoom;
@@ -178,10 +178,11 @@ const Render = {
         else { r = crewRGB[crew][0]; g = crewRGB[crew][1]; b = crewRGB[crew][2]; }
         a = 1; sz = e.self ? 11 : 9;
       } else {
-        const team = (e.f & 3) === (S.flags & 3);
-        r = team ? 0.3 : 1.0; g = team ? 1.0 : 0.35; b = team ? 0.5 : 0.3;
         const pulse = 0.55 + 0.2 * Math.sin(performance.now() / 300 + hue * 9);
-        a = e.self ? 0.75 : pulse * 0.6; sz = e.self ? 34 : 26;
+        if (e.self) { r = 1.0; g = 0.95; b = 0.85; a = 0.32; }
+        else if ((e.f & 3) === (S.flags & 3)) { r = 0.3; g = 1.0; b = 0.5; a = pulse * 0.38; }
+        else { r = 1.0; g = 0.35; b = 0.3; a = pulse * 0.38; }
+        sz = e.self ? 20 : 16;
       }
       for (let k = 0; k < 6; k++) {
         if (v + 9 > this.vdata.length) break;

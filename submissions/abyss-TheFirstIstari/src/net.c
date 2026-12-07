@@ -309,15 +309,17 @@ int net_run(cfg_t *cfg) {
         uint64_t t3 = now_ns();
         if (n.stats && t3 - last_stat >= 1000000000ULL) {
             last_stat = t3;
-            uint64_t txb = 0, txd = 0;
+            uint64_t txb = 0, txd = 0, txdrop = 0;
             for (int i = 0; i < n.n_fan; i++) {
                 txb += fan_w_bytes(n.fanw[i]);
                 txd += fan_w_dgrams(n.fanw[i]);
+                txdrop += fan_w_drops(n.fanw[i]);
             }
             fprintf(stderr,
-                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms tx=%lluMB/%lludg\n",
+                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms tx=%lluMB/%lludg drop=%llu\n",
                     tick, fan_count(), (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6,
-                    (unsigned long long)txb >> 20, (unsigned long long)txd);
+                    (unsigned long long)txb >> 20, (unsigned long long)txd,
+                    (unsigned long long)txdrop);
         }
         tick++;
         if (atomic_load(&g_stop)) break;

@@ -18,3 +18,4 @@ void fan_shard(fan_w_t *w, sim_t *s, uint32_t tick, int shard, int nshards,
 uint64_t fan_w_bytes(fan_w_t *w);
 uint64_t fan_w_dgrams(fan_w_t *w);
 uint64_t fan_w_viewers(fan_w_t *w);
+uint64_t fan_w_drops(fan_w_t *w);

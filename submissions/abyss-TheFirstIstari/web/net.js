@@ -95,27 +95,31 @@ function onFrames(op, dv, q, len, buf) {
     chatLog(`${nm}: ${text}`);
     AudioSys.ping();
   } else if (op === 0xa4) { // G_ATLAS
-    const n = buf[q];
+    const n = buf[q], end = q + len;
     S.atlas = [];
     let p = q + 1;
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < n && i < 32 && p + 13 <= end; i++) {
       const id = dv.getUint32(p, true), ore = Number(dv.getBigUint64(p + 4, true));
       const m = buf[p + 12];
+      if (p + 13 + m > end) break;
       S.atlas.push({ id, ore, name: new TextDecoder().decode(buf.slice(p + 13, p + 13 + m)) });
       p += 13 + m;
     }
     showAtlas();
   } else if (op === 0xa5) { // G_CREW
-    S.crew = buf[q];
-    const runs = dv.getUint16(q + 1, true);
+    const team = buf[q];
+    if (team > 3) return;
+    S.crew = team;
+    const runs = dv.getUint16(q + 1, true), end = q + len;
     let p = q + 3, cell = 0;
     // chunks arrive in order; first chunk resets
     if (S._crewChunks === undefined || performance.now() - S._crewAt > 1000) {
       S.stake.fill(0xFF); S._crewCell = 0; S._crewAt = performance.now();
     }
     cell = S._crewCell;
-    for (let i = 0; i < runs; i++) {
+    for (let i = 0; i < runs && p + 3 <= end; i++) {
       const t = buf[p], c = dv.getUint16(p + 1, true);
+      if (t > 3 && t !== 0xFF) { p += 3; continue; }
       for (let k = 0; k < c && cell < 4096; k++) S.stake[cell++] = t;
       p += 3;
     }

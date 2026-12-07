@@ -79,7 +79,6 @@ struct fan_w {
     uint8_t slots[DGRAM_SLOTS][DGRAM_MAX];
     uint16_t slot_len[DGRAM_SLOTS];
     uint16_t slot_nrel[DGRAM_SLOTS];
-    uint8_t order[DGRAM_SLOTS];
     uint8_t msg[REL_MAX + 64];
     uint16_t *recs;
     uint32_t recs_cap;
@@ -94,7 +93,7 @@ struct fan_w {
         uint8_t nseg[BATCH];
         int n;
     } b[16];
-    uint64_t bytes, dgrams, viewers;
+    uint64_t bytes, dgrams, viewers, drops;
 };
 
 fan_w_t *fan_w_new(void) {
@@ -117,6 +116,7 @@ void fan_w_free(fan_w_t *w) {
 uint64_t fan_w_bytes(fan_w_t *w) { return w->bytes; }
 uint64_t fan_w_dgrams(fan_w_t *w) { return w->dgrams; }
 uint64_t fan_w_viewers(fan_w_t *w) { return w->viewers; }
+uint64_t fan_w_drops(fan_w_t *w) { return w->drops; }
 
 #define PUSH(arr, cap, n, v) do { \
     if ((n) == (cap)) { \
@@ -295,11 +295,16 @@ packed:;
     struct { uint8_t *p; uint16_t len; uint32_t seq; } pieces[64];
     int npiece = 0;
     size_t rel_bytes = 0;
-    for (size_t i = 0; i < sess->uq_len && npiece < 64; i++) {
+    uint32_t rel_next_out = sess->send_next; // everything below was sent >= once
+    for (size_t i = 0; i < sess->uq_len; i++) {
         size_t at = (sess->uq_head + i) % sess->uq_cap;
         uint32_t st = sess->uq[at].sent_tick;
         if (st != (uint32_t)-1 && tick - st < RESEND_TICKS) continue;
-        if (rel_bytes + sess->uq[at].len > REL_SNAP_CAP) break;
+        if (npiece == 64 || rel_bytes + sess->uq[at].len > REL_SNAP_CAP) {
+            if (st == (uint32_t)-1 && sess->uq[at].seq < rel_next_out)
+                rel_next_out = sess->uq[at].seq;
+            continue;
+        }
         sess->uq[at].sent_tick = tick;
         pieces[npiece].p = sess->uq[at].p;
         pieces[npiece].len = sess->uq[at].len;
@@ -378,21 +383,15 @@ packed:;
     FLUSH_DGRAM();
 #undef FLUSH_DGRAM
     if (!nd) return;
-    // 8. largest-first (GSO: all but last equal), headers, batch
-    for (int i = 0; i < nd; i++) w->order[i] = (uint8_t)i;
-    for (int i = 1; i < nd; i++) { // insertion sort, nd tiny
-        uint8_t o = w->order[i];
-        int j = i - 1;
-        while (j >= 0 && w->slot_len[w->order[j]] < w->slot_len[o]) {
-            w->order[j + 1] = w->order[j];
-            j--;
-        }
-        w->order[j + 1] = o;
-    }
-    uint16_t first = w->slot_len[w->order[0]];
+    // 8. emit in BUILD order (reliable, STATE, TICK_END last — the client
+    // closes the tick at TICK_END, so sorting by size would turn records
+    // into misses). GSO pads all-but-last to the max instead.
+    uint16_t first = 0;
+    for (int i = 0; i < nd; i++)
+        if (w->slot_len[i] > first) first = w->slot_len[i];
     size_t total = 0;
     for (int i = 0; i < nd; i++)
-        total += (i < nd - 1) ? first : w->slot_len[w->order[i]];
+        total += (i < nd - 1) ? first : w->slot_len[i];
     if (w->arena_n + total + 64 > ARENA_SIZE) {
         for (int p = 0; p < 16; p++)
             if (w->b[p].n) batch_flush(w, p, fds);
@@ -402,13 +401,12 @@ packed:;
     size_t off = 0;
     uint32_t ack = atomic_load_explicit(&sess->recv_next, memory_order_relaxed);
     for (int i = 0; i < nd; i++) {
-        int o = w->order[i];
-        size_t L = (i < nd - 1) ? first : w->slot_len[o];
+        size_t L = (i < nd - 1) ? first : w->slot_len[i];
         uint8_t *dst = base + off;
-        memcpy(dst + DATA_HDR, w->slots[o] + DATA_HDR, w->slot_len[o] - DATA_HDR);
-        if (L > w->slot_len[o]) memset(dst + w->slot_len[o], 0, L - w->slot_len[o]);
-        data_hdr(dst, sess->id, ack, tick, sess->send_next, (uint8_t)i, (uint8_t)nd);
-        wr16le(dst + 19, w->slot_nrel[o]);
+        memcpy(dst + DATA_HDR, w->slots[i] + DATA_HDR, w->slot_len[i] - DATA_HDR);
+        if (L > w->slot_len[i]) memset(dst + w->slot_len[i], 0, L - w->slot_len[i]);
+        data_hdr(dst, sess->id, ack, tick, rel_next_out, (uint8_t)i, (uint8_t)nd);
+        wr16le(dst + 19, w->slot_nrel[i]);
         off += L;
     }
     w->arena_n += off;
@@ -448,7 +446,7 @@ static void batch_flush(fan_w_t *w, int port, const int *fds) {
     if (!n) return;
 #ifdef __linux__
     int rc = sendmmsg(fds[port], (struct mmsghdr *)w->b[port].m, (unsigned)n, 0);
-    (void)rc; // drops counted by caller sampling; reliability covers
+    w->drops += (uint64_t)(rc < 0 ? n : n - rc); // reliability covers resends
 #else
     for (int i = 0; i < n; i++) { // no GSO: split into datagrams
         uint8_t *base = w->b[port].v[i].iov_base;
