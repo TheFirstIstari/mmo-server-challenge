@@ -46,6 +46,7 @@ void fan_init(void) {
     if (!g_items || !g_x || !g_y || !g_id || !g_fl) die("fan grid oom\n");
 }
 void fan_build(sim_t *s) {
+    sim_refresh_hot(s); // tick-fresh positions/flags for STATE + grid
     memset(g_start, 0, sizeof g_start);
     for (uint32_t i = 0; i < s->n; i++) {
         if (!s->alive[i]) continue;
@@ -162,37 +163,77 @@ typedef struct {
     uint32_t nrec, ninfo;
     int full; // 0 = near scan (<=50), 1 = full scan (<=150, stagger turn)
 } scan_ctx_t;
-
-static inline void scan_candidate(scan_ctx_t *c, uint16_t q, float x, float y) {
+// Vector distance filter: candidate indices with d2 <= lim2. AVX2 on x86
+// (8-wide compare + scalar bit drain, no LUT), scalar elsewhere. Uses
+// separate mul+add (bit-identical to scalar; no FMA contraction surprises).
+#if defined(__x86_64__) && defined(__AVX2__)
+#include <immintrin.h>
+static uint32_t scan_filter(const float *px, const float *py, uint32_t b, uint32_t e,
+                            float vx, float vy, float lim2, uint32_t *cand) {
+    __m256 vx8 = _mm256_set1_ps(vx), vy8 = _mm256_set1_ps(vy);
+    __m256 l2 = _mm256_set1_ps(lim2);
+    uint32_t n = 0, j = b, e8 = b + ((e - b) & ~7u);
+    for (; j < e8; j += 8) {
+        __m256 dx = _mm256_sub_ps(_mm256_loadu_ps(px + j), vx8);
+        __m256 dy = _mm256_sub_ps(_mm256_loadu_ps(py + j), vy8);
+        __m256 d2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
+        unsigned mask = (unsigned)_mm256_movemask_ps(_mm256_cmp_ps(d2, l2, _CMP_LE_OQ));
+        while (mask) {
+            unsigned bit = __builtin_ctz(mask);
+            mask &= mask - 1;
+            cand[n++] = j + bit;
+        }
+    }
+    for (; j < e; j++) {
+        float ddx = px[j] - vx, ddy = py[j] - vy;
+        if (ddx * ddx + ddy * ddy <= lim2) cand[n++] = j;
+    }
+    return n;
+}
+#else
+static uint32_t scan_filter(const float *px, const float *py, uint32_t b, uint32_t e,
+                            float vx, float vy, float lim2, uint32_t *cand) {
+    uint32_t n = 0;
+    for (uint32_t j = b; j < e; j++) {
+        float ddx = px[j] - vx, ddy = py[j] - vy;
+        if (ddx * ddx + ddy * ddy <= lim2) cand[n++] = j;
+    }
+    return n;
+}
+#endif
+static inline void scan_emit(scan_ctx_t *c, uint16_t q) {
     fan_w_t *w = c->w;
-    if (q == c->v) return;
-    float dx = x - c->vx, dy = y - c->vy; // streaming loads first ...
-    float lim = c->full ? AOI : NEAR;
-    if (dx * dx + dy * dy > lim * lim) return;
-    if (w->stamp[q] == w->tag) return; // ... random stamp only for in-range
+    if (q == c->v || w->stamp[q] == w->tag) return;
     w->stamp[q] = w->tag;
     PUSH(w->recs, w->recs_cap, c->nrec, q);
     PUSH(w->infos, w->infos_cap, c->ninfo, q);
     vis_add(c->w, c->s, c->v, q);
 }
 
+// Two passes per row-span (cells in a row are contiguous in the grid):
+// 1. streaming d2 filter (autovectorized) 2. scalar stamp/enter on survivors.
 static void scan_circle(scan_ctx_t *c, float R) {
     int cy0 = (int)((c->vy - R) / CELL), cy1 = (int)((c->vy + R) / CELL);
     if (cy0 < 0) cy0 = 0;
     if (cy1 > GRID - 1) cy1 = GRID - 1;
-    float R2 = R * R;
+    float lim = c->full ? AOI : NEAR;
+    float lim2 = lim * lim, R2 = R * R;
+    float vx = c->vx, vy = c->vy;
+    const float *px = g_x, *py = g_y;
+    uint32_t cand[1024];
     for (int cy = cy0; cy <= cy1; cy++) {
         float ry0 = cy * CELL, ry1 = ry0 + CELL;
-        float dy = c->vy < ry0 ? ry0 - c->vy : c->vy > ry1 ? c->vy - ry1 : 0;
+        float dy = vy < ry0 ? ry0 - vy : vy > ry1 ? vy - ry1 : 0;
         if (dy > R) continue;
         float dx = sqrtf(R2 - dy * dy);
-        int cx0 = (int)((c->vx - dx) / CELL), cx1 = (int)((c->vx + dx) / CELL);
+        int cx0 = (int)((vx - dx) / CELL), cx1 = (int)((vx + dx) / CELL);
         if (cx0 < 0) cx0 = 0;
         if (cx1 > GRID - 1) cx1 = GRID - 1;
-        for (int cx = cx0; cx <= cx1; cx++) {
-            uint32_t b = g_start[cy * GRID + cx], e = g_start[cy * GRID + cx + 1];
-            for (uint32_t j = b; j < e; j++)
-                scan_candidate(c, g_items[j], g_x[j], g_y[j]);
+        uint32_t b = g_start[cy * GRID + cx0], e = g_start[cy * GRID + cx1 + 1];
+        for (uint32_t s = b; s < e; s += 1024) {
+            uint32_t m = s + 1024 < e ? s + 1024 : e;
+            uint32_t n = scan_filter(px, py, s, m, vx, vy, lim2, cand);
+            for (uint32_t k = 0; k < n; k++) scan_emit(c, g_items[cand[k]]);
         }
     }
 }
@@ -276,8 +317,7 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
     // 4. INFO + LEAVE frames into stage (after tick's frames: WELCOME first)
     for (uint32_t i = 0; i < c.ninfo; i++) {
         uint16_t q = w->infos[i];
-        const char *nm = s->names + (size_t)q * 17;
-        s_info(&sess->stage, s->ids[q], nm, strlen(nm));
+        s_info(&sess->stage, s->ids[q], s->names + (size_t)q * 17, s->nlen[q]);
     }
     for (uint32_t i = 0; i < nleave;) {
         uint16_t m = (uint16_t)((nleave - i > LEAVE_MAX_PER_FRAME) ? LEAVE_MAX_PER_FRAME : nleave - i);
@@ -364,11 +404,7 @@ packed:;
         wr16le(dp + dl + 7, m);
         size_t rp = dl + 9;
         for (uint16_t k = 0; k < m; k++) {
-            uint16_t q = w->recs[i++];
-            wr32le(dp + rp, s->ids[q]);
-            wrf32le(dp + rp + 4, s->xs[q]);
-            wrf32le(dp + rp + 8, s->ys[q]);
-            dp[rp + 12] = s->flags[q];
+            memcpy(dp + rp, &s->hot[w->recs[i++]], STATE_RECORD);
             rp += STATE_RECORD;
         }
         dl = rp;

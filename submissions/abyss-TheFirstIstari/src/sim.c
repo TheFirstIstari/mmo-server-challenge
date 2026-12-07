@@ -19,6 +19,7 @@ void sim_free(sim_t *s) {
     free(s->alive); free(s->ids); free(s->xs); free(s->ys);
     free(s->dxs); free(s->dys); free(s->move_seq); free(s->flags);
     free(s->layers); free(s->use_last); free(s->use_total); free(s->names);
+    free(s->nlen); free(s->hot);
     free(s->sess); free(s->vis); free(s->vis_n); free(s->vis_cap);
     free(s->free);
     memset(s, 0, sizeof *s);
@@ -34,6 +35,7 @@ static int sim_grow(sim_t *s) {
     G(move_seq, uint32_t); G(flags, uint8_t); G(layers, uint8_t);
     G(use_last, int32_t); G(use_total, uint64_t);
     { char *p = realloc(s->names, (size_t)cap * 17); if (!p) { return 0; } s->names = p; }
+    G(nlen, uint8_t); G(hot, phot_t);
     G(sess, session_t *); G(vis, visent_t *);
     G(vis_n, uint16_t); G(vis_cap, uint16_t);
 #undef G
@@ -68,6 +70,7 @@ uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y
         memcpy(s->names + (size_t)slot * 17, name, strlen(name) + 1);
     else
         snprintf(s->names + (size_t)slot * 17, 17, "Player%u", nid);
+    s->nlen[slot] = (uint8_t)strlen(s->names + (size_t)slot * 17);
     s->sess[slot] = sess;
     s->vis_n[slot] = 0;
     if (!s->vis[slot]) { // (reused slots keep a freed NULL; see remove)
@@ -124,6 +127,15 @@ void sim_step(sim_t *s) {
         float ny = s->ys[i] + 5.0f * (dy / len);
         s->xs[i] = nx < 0 ? 0 : nx > WORLD_SIZE ? WORLD_SIZE : nx;
         s->ys[i] = ny < 0 ? 0 : ny > WORLD_SIZE ? WORLD_SIZE : ny;
+    }
+}
+void sim_refresh_hot(sim_t *s) {
+    for (uint32_t i = 0; i < s->n; i++) {
+        if (!s->alive[i]) continue;
+        s->hot[i].id = s->ids[i];
+        s->hot[i].x = s->xs[i];
+        s->hot[i].y = s->ys[i];
+        s->hot[i].flags = s->flags[i];
     }
 }
 // splitmix draw + reflection, f64 exactly per spec

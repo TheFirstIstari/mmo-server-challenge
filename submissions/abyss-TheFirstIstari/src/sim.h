@@ -13,6 +13,9 @@
 // Visible-set entry: slot + id at enter time (detects slot reuse).
 typedef struct { uint16_t slot; uint16_t _pad; uint32_t id; } visent_t;
 
+// Tick-fresh STATE source: first 13 bytes ARE the wire record (id,x,y,flags).
+typedef struct { uint32_t id; float x, y; uint8_t flags, _p[3]; } phot_t;
+
 typedef struct {
     // hot SoA, indexed by slot
     uint8_t *alive;
@@ -23,6 +26,8 @@ typedef struct {
     int32_t *use_last;   // tick of last accepted USE
     uint64_t *use_total; // USE-only ledger
     char *names;         // 17 bytes each
+    uint8_t *nlen;       // strlen per slot (set at join, avoids per-INFO strlen)
+    phot_t *hot;         // refreshed per tick post-movement (fan-out reads)
     session_t **sess;
     // visible sets (fan-out owned, allocated here)
     visent_t **vis;
@@ -51,6 +56,7 @@ void sim_move(sim_t *s, uint16_t slot, uint32_t seq, float dx, float dy);
 int sim_use(sim_t *s, uint16_t slot, uint32_t tick, uint16_t *outcome,
             uint64_t *balance);
 void sim_step(sim_t *s); // move everyone exactly 5u/tick
+void sim_refresh_hot(sim_t *s); // rebuild hot[] for fan-out
 // Hotspot for tick (advances path as needed). x/y f32 for the wire.
 void sim_hotspot(sim_t *s, uint32_t tick, float *x, float *y);
 void sim_hotspot_d(sim_t *s, uint32_t tick, double *x, double *y); // exact
