@@ -165,10 +165,11 @@ typedef struct {
 
 static inline void scan_candidate(scan_ctx_t *c, uint16_t q, float x, float y) {
     fan_w_t *w = c->w;
-    if (q == c->v || w->stamp[q] == w->tag) return;
-    float dx = x - c->vx, dy = y - c->vy;
+    if (q == c->v) return;
+    float dx = x - c->vx, dy = y - c->vy; // streaming loads first ...
     float lim = c->full ? AOI : NEAR;
     if (dx * dx + dy * dy > lim * lim) return;
+    if (w->stamp[q] == w->tag) return; // ... random stamp only for in-range
     w->stamp[q] = w->tag;
     PUSH(w->recs, w->recs_cap, c->nrec, q);
     PUSH(w->infos, w->infos_cap, c->ninfo, q);
