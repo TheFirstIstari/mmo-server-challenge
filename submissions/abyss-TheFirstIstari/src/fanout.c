@@ -359,15 +359,13 @@ packed:;
     { // TICK_END (always, even at the cost of the last STATE dgram)
         size_t need = 21;
         if (full) {
-            nd--;
+            nd--; // evict last dgram for room (rel inside resends in 5 ticks)
             dp = w->slots[nd] + DATA_HDR; dl = 0; dnrel = 0;
-            full = 0;
         } else if (dl + need > DGRAM_MAX - DATA_HDR) {
             FLUSH_DGRAM();
             if (full) {
                 nd--;
                 dp = w->slots[nd] + DATA_HDR; dl = 0; dnrel = 0;
-                full = 0;
             }
         }
         wr16le(dp + dl, (uint16_t)(need - 2));
