@@ -1,0 +1,19 @@
+html, body { margin: 0; height: 100%; background: #010409; overflow: hidden; font-family: monospace; }
+#gl, #overlay { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+#overlay { pointer-events: none; }
+#hud { position: fixed; top: 8px; left: 10px; color: #9fd8ff; font-size: 13px; text-shadow: 0 0 6px #000; pointer-events: none; }
+#hud #stats { font-size: 16px; margin-top: 2px; }
+#hud #stats span { margin-right: 14px; }
+#ore { color: #ffd75e; }
+#minimap { position: fixed; right: 10px; bottom: 10px; border: 1px solid #1c3a55; border-radius: 4px; background: #010409; }
+#atlas { position: fixed; right: 10px; top: 10px; background: rgba(1, 8, 20, .85); border: 1px solid #1c3a55; border-radius: 4px; color: #cfe9ff; padding: 8px 12px; font-size: 12px; max-width: 240px; }
+#atlas.hidden { display: none; }
+#atlas h3 { margin: 0 0 6px; font-size: 12px; color: #ffd75e; }
+#atlas ol { margin: 0; padding-left: 20px; }
+#feed { position: fixed; left: 10px; bottom: 64px; color: #ffe9a8; font-size: 13px; text-shadow: 0 0 6px #000; pointer-events: none; }
+#feed div { margin-top: 4px; animation: fade 8s forwards; }
+@keyframes fade { 0%, 70% { opacity: 1; } 100% { opacity: 0; } }
+#chat { position: fixed; left: 10px; bottom: 10px; width: min(420px, 60vw); }
+#chat_log { color: #bfe3ff; font-size: 12px; text-shadow: 0 0 6px #000; max-height: 110px; overflow: hidden; pointer-events: none; }
+#chat_in { width: 100%; background: rgba(1, 8, 20, .8); border: 1px solid #1c3a55; color: #dff2ff; border-radius: 4px; padding: 5px 8px; font: 12px monospace; display: none; }
+#help { position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); color: #5f7f9d; font-size: 11px; pointer-events: none; white-space: nowrap; }
