@@ -19,3 +19,6 @@ uint64_t fan_w_bytes(fan_w_t *w);
 uint64_t fan_w_dgrams(fan_w_t *w);
 uint64_t fan_w_viewers(fan_w_t *w);
 uint64_t fan_w_drops(fan_w_t *w);
+uint64_t fan_w_tscan(fan_w_t *w);
+uint64_t fan_w_tpack(fan_w_t *w);
+uint64_t fan_w_tsend(fan_w_t *w);

@@ -93,7 +93,7 @@ struct fan_w {
         uint8_t nseg[BATCH];
         int n;
     } b[16];
-    uint64_t bytes, dgrams, viewers, drops;
+    uint64_t bytes, dgrams, viewers, drops, t_scan, t_pack, t_send;
 };
 
 fan_w_t *fan_w_new(void) {
@@ -117,6 +117,14 @@ uint64_t fan_w_bytes(fan_w_t *w) { return w->bytes; }
 uint64_t fan_w_dgrams(fan_w_t *w) { return w->dgrams; }
 uint64_t fan_w_viewers(fan_w_t *w) { return w->viewers; }
 uint64_t fan_w_drops(fan_w_t *w) { return w->drops; }
+uint64_t fan_w_tscan(fan_w_t *w) { return w->t_scan; }
+uint64_t fan_w_tpack(fan_w_t *w) { return w->t_pack; }
+uint64_t fan_w_tsend(fan_w_t *w) { return w->t_send; }
+static int stats_on(void) {
+    static int st = -1;
+    if (st < 0) st = getenv("STATS") ? 1 : 0;
+    return st;
+}
 
 #define PUSH(arr, cap, n, v) do { \
     if ((n) == (cap)) { \
@@ -189,6 +197,7 @@ static void batch_flush(fan_w_t *w, int port, const int *fds);
 static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const int *fds) {
     session_t *sess = s->sess[v];
     if (!sess || atomic_load(&sess->dead)) return;
+    uint64_t tv0 = stats_on() ? now_ns() : 0;
     if (s->cap > w->stamp_cap) {
         uint64_t *p = realloc(w->stamp, (size_t)s->cap * sizeof *p);
         if (!p) die("stamp oom\n");
@@ -255,6 +264,7 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         c.full = 1;
         scan_circle(&c, KEEP);
     }
+    uint64_t tv1 = tv0 ? now_ns() : 0;
 
     // 4. INFO + LEAVE frames into stage (after tick's frames: WELCOME first)
     for (uint32_t i = 0; i < c.ninfo; i++) {
@@ -437,11 +447,13 @@ packed:;
     w->bytes += off;
     w->dgrams += (uint64_t)nd;
     w->viewers++;
+    if (tv0) { w->t_scan += tv1 - tv0; w->t_pack += now_ns() - tv1; }
 }
 
 static void batch_flush(fan_w_t *w, int port, const int *fds) {
     int n = w->b[port].n;
     if (!n) return;
+    uint64_t ts0 = stats_on() ? now_ns() : 0;
 #ifdef __linux__
     int rc = sendmmsg(fds[port], (struct mmsghdr *)w->b[port].m, (unsigned)n, 0);
     w->drops += (uint64_t)(rc < 0 ? n : n - rc); // reliability covers resends
@@ -462,6 +474,7 @@ static void batch_flush(fan_w_t *w, int port, const int *fds) {
     }
 #endif
     w->b[port].n = 0;
+    if (ts0) w->t_send += now_ns() - ts0;
 }
 
 void fan_shard(fan_w_t *w, sim_t *s, uint32_t tick, int shard, int nshards, const int *fds) {
