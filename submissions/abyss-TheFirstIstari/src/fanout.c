@@ -139,11 +139,12 @@ static int stats_on(void) {
 // Append one enter to the visible set (realloc-rare).
 static void vis_add(sim_t *s, uint16_t v, uint16_t q) {
     if (s->vis_n[v] == s->vis_cap[v]) {
-        uint16_t nc = s->vis_cap[v] ? s->vis_cap[v] * 2 : 16;
+        uint32_t nc = s->vis_cap[v] ? (uint32_t)s->vis_cap[v] * 2 : 16;
+        if (nc > 65535) nc = 65535; // vis_n < N <= 65535 always fits
         visent_t *p = realloc(s->vis[v], (size_t)nc * sizeof *p);
         if (!p) die("vis oom\n");
         s->vis[v] = p;
-        s->vis_cap[v] = nc;
+        s->vis_cap[v] = (uint16_t)nc;
     }
     s->vis[v][s->vis_n[v]].slot = q;
     s->vis[v][s->vis_n[v]].id = s->ids[q];
@@ -230,11 +231,12 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
                     PUSH(w->recs, w->recs_cap, c.nrec, q);
                     PUSH(w->infos, w->infos_cap, c.ninfo, q);
                     if (vn == s->vis_cap[v]) { // grow before write
-                        uint16_t nc = s->vis_cap[v] ? s->vis_cap[v] * 2 : 16;
+                        uint32_t nc = s->vis_cap[v] ? (uint32_t)s->vis_cap[v] * 2 : 16;
+                        if (nc > 65535) nc = 65535;
                         visent_t *p = realloc(s->vis[v], (size_t)nc * sizeof *p);
                         if (!p) die("vis oom\n");
                         s->vis[v] = vis = p;
-                        s->vis_cap[v] = nc;
+                        s->vis_cap[v] = (uint16_t)nc;
                     }
                     vis[vn].slot = q;
                     vis[vn].id = s->ids[q];
