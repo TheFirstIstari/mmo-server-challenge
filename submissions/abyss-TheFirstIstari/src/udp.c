@@ -319,7 +319,7 @@ void *sess_alloc_blob(session_t *s, size_t n) {
     return malloc(REL_MAX + 64);
 }
 void sess_free_blob(session_t *s, void *p) {
-    if (s->blobs_n < 8) {
+    if (s->blobs_n < 64) { // storms recycle fully; barrier-ordered, race-free
         *(void **)p = s->blobs;
         s->blobs = p;
         s->blobs_n++;
