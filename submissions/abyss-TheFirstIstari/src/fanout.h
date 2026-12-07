@@ -1,0 +1,20 @@
+// Fan-out: counting-sort grid + viewer-sharded visibility, packing, send.
+// Tick thread builds the grid; workers run shards. Send path is #ifdef'd:
+// Linux sendmmsg+GSO, elsewhere plain sendmsg (same bytes, for tests).
+#pragma once
+#include "sim.h"
+
+void fan_init(void);          // allocate grid arrays (call once)
+void fan_build(sim_t *s);     // tick thread: grid from alive players
+uint32_t fan_count(void);     // players in grid
+
+typedef struct fan_w fan_w_t;
+fan_w_t *fan_w_new(void);
+void fan_w_free(fan_w_t *w);
+// Shard viewers (slot%nshards==shard), build snapshots, batch+send per port.
+// fds[16]: one datagram socket per port. Stats accumulate in w.
+void fan_shard(fan_w_t *w, sim_t *s, uint32_t tick, int shard, int nshards,
+               const int *fds);
+uint64_t fan_w_bytes(fan_w_t *w);
+uint64_t fan_w_dgrams(fan_w_t *w);
+uint64_t fan_w_viewers(fan_w_t *w);

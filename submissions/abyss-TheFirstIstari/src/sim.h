@@ -10,6 +10,9 @@
 #define HOTSPOT_RADIUS 200.0f
 #define MAX_PLAYERS 65535
 
+// Visible-set entry: slot + id at enter time (detects slot reuse).
+typedef struct { uint16_t slot; uint16_t _pad; uint32_t id; } visent_t;
+
 typedef struct {
     // hot SoA, indexed by slot
     uint8_t *alive;
@@ -22,7 +25,7 @@ typedef struct {
     char *names;         // 17 bytes each
     session_t **sess;
     // visible sets (fan-out owned, allocated here)
-    uint16_t **vis;
+    visent_t **vis;
     uint16_t *vis_n, *vis_cap;
     // slots
     uint16_t *free;

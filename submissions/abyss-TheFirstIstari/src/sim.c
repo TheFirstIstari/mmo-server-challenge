@@ -34,11 +34,11 @@ static int sim_grow(sim_t *s) {
     G(move_seq, uint32_t); G(flags, uint8_t); G(layers, uint8_t);
     G(use_last, int32_t); G(use_total, uint64_t);
     { char *p = realloc(s->names, (size_t)cap * 17); if (!p) { return 0; } s->names = p; }
-    G(sess, session_t *); G(vis, uint16_t *);
+    G(sess, session_t *); G(vis, visent_t *);
     G(vis_n, uint16_t); G(vis_cap, uint16_t);
 #undef G
     memset(s->alive + s->cap, 0, cap - s->cap);
-    memset(s->vis + s->cap, 0, (size_t)(cap - s->cap) * sizeof(uint16_t *));
+    memset(s->vis + s->cap, 0, (size_t)(cap - s->cap) * sizeof(visent_t *));
     s->cap = cap;
     return 1;
 }
@@ -71,7 +71,7 @@ uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y
     s->sess[slot] = sess;
     s->vis_n[slot] = 0;
     if (!s->vis[slot]) { // (reused slots keep a freed NULL; see remove)
-        s->vis[slot] = malloc(16 * sizeof(uint16_t));
+        s->vis[slot] = malloc(16 * sizeof(visent_t));
         s->vis_cap[slot] = s->vis[slot] ? 16 : 0;
     }
     sess->slot = slot;

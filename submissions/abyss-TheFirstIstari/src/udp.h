@@ -25,7 +25,7 @@ struct session {
     uint64_t nonce;
     // RX-owned:
     uint64_t last_ns, born_ns;
-    uint32_t recv_next;
+    atomic_uint recv_next; // fan-out reads (relaxed) for the ack field
     struct { uint32_t seq; uint8_t *p; uint16_t len; } ooo[OOO_CAP];
     uint8_t ooo_n, hello;
     uint32_t win_tick, win_msgs;
@@ -44,6 +44,8 @@ struct session {
     void *blobs; // freed-body stack (first word = next)
     uint8_t blobs_n;
     uint16_t slot;
+    uint8_t port;  // port index (set by RX at CONNECT)
+    buf_t stage;   // tick-appended frames, fan-out packs+clears per tick
 };
 
 typedef struct {
@@ -58,6 +60,7 @@ typedef struct {
     uint32_t mask;
     uint32_t n_sess;
     ring_t *ring;
+    uint8_t port_idx; // set by net.c after creation
     uint64_t secret, boot_ns;
     // stats (RX-thread only):
     uint64_t n_rx, n_hello, n_conn, n_data, n_kill, n_drop;

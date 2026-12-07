@@ -134,22 +134,24 @@ static int deliver_msg(udp_rx_t *u, session_t *s, const uint8_t *p, size_t n) {
 }
 // Insert (seq,p,n); deliver in order. Returns 0 to kill.
 static int rel_in(udp_rx_t *u, session_t *s, uint32_t seq, const uint8_t *p, size_t n) {
-    if (seq < s->recv_next) return 1; // duplicate
-    if (seq == s->recv_next) {
+    uint32_t rn = atomic_load_explicit(&s->recv_next, memory_order_relaxed);
+    if (seq < rn) return 1; // duplicate
+    if (seq == rn) {
         if (!deliver_msg(u, s, p, n)) return 0;
-        s->recv_next++;
+        rn++;
         for (;;) { // drain OOO
             int found = -1;
             for (int i = 0; i < s->ooo_n; i++)
-                if (s->ooo[i].seq == s->recv_next) { found = i; break; }
+                if (s->ooo[i].seq == rn) { found = i; break; }
             if (found < 0) break;
             uint8_t *op = s->ooo[found].p;
             uint16_t ol = s->ooo[found].len;
             s->ooo[found] = s->ooo[--s->ooo_n];
             if (!deliver_msg(u, s, op, ol)) { free(op); return 0; }
             free(op);
-            s->recv_next++;
+            rn++;
         }
+        atomic_store_explicit(&s->recv_next, rn, memory_order_relaxed);
         return 1;
     }
     // future: stash (loss is ~2e-6; resend covers a full stash)
@@ -208,10 +210,13 @@ size_t udp_on_dgram(udp_rx_t *u, const uint8_t *d, size_t n,
         s->alen = alen;
         s->nonce = nonce;
         s->last_ns = s->born_ns = now_ns;
-        s->recv_next = s->send_next = 1;
-        s->slot = SLOT_NONE;
+        atomic_init(&s->recv_next, 1);
         atomic_init(&s->dead, false);
         atomic_init(&s->kill_req, false);
+        s->send_next = 1;
+        s->port = u->port_idx;
+        s->slot = SLOT_NONE;
+        buf_init(&s->stage);
         e = tab_slot(u, addr, alen);
         e->used = 1;
         memcpy(&e->addr, addr, alen);
@@ -364,6 +369,7 @@ void sess_free_all(session_t *s) {
     }
     for (int i = 0; i < s->ooo_n; i++) free(s->ooo[i].p);
     s->ooo_n = 0;
+    buf_free(&s->stage);
 }
 size_t data_hdr(uint8_t *out, uint32_t session, uint32_t ack, uint32_t tick,
                 uint32_t rel_next, uint8_t seg, uint8_t nseg) {

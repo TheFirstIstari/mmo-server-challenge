@@ -1,5 +1,5 @@
 CC ?= cc
-CSTD = -std=gnu11
+CSTD = -std=gnu11 -D_GNU_SOURCE
 WARN = -Wall -Wextra -Werror -Wno-unused-parameter
 OPT = -O3 -march=native -flto -ffp-contract=off
 CFLAGS ?= $(CSTD) $(WARN) $(OPT)
@@ -13,7 +13,7 @@ all: bin/abyss-server
 bin/abyss-server: $(SRC) | bin
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
 
-LIB = src/proto.c src/util.c src/udp.c src/sim.c
+LIB = src/proto.c src/util.c src/udp.c src/sim.c src/fanout.c
 
 build/test_%: src/test_%.c $(LIB) | build
 	$(CC) $(CSTD) -g -O1 -Wall -Wextra -Werror -o $@ $^ $(LDFLAGS)
