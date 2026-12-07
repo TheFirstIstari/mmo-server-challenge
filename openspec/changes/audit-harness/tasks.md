@@ -8,3 +8,6 @@
 - [ ] Differential vectors: movement (f32 edge cases) + hotspot path
 - [ ] Fork CI: build + unit + check-mode conformance on every push
 - [ ] Greptile (or equivalent) review on the submission PR pre-deadline
+- [ ] Loss/reorder/dup injection (1% loss): `--mode check` stays green
+- [ ] Slow-client kill test (backlog cap) + handshake abuse tests
+- [ ] Under-load sanitizer runs (2k+ bots, not just unit tests)

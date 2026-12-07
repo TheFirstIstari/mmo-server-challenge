@@ -5,9 +5,10 @@
 Open 10,000 × 10,000 field. No terrain file, one layer. 4 teams, assigned
 round-robin on join (stored 2 bits in `flags`).
 
-- **Ore**: deterministic lattice — node existence/value at (x,y,tick) is a
-  pure hash function. Client draws it (JS port of the hash); server resolves
-  lazily only when someone mines. Zero storage, zero wire, zero per-tick CPU.
+- **Ore**: deterministic lattice — 32-bit integer hash of (cell, 6 s epoch)
+  (xxhash32-style; bit-identical in C and JS via `Math.imul`). No depletion:
+  nodes are infinite, each player has an 8-cell recent-mined ring (60 s).
+  Zero storage, zero wire, zero per-tick CPU.
 - **USE (`T`) = mine**: core roll (fixed odds → balance, untouched) plus ore
   credit if a node is within 40u (personal event, ~16 B). Bots mine too:
   ~2,300 USE/s server-wide at 15k ≈ 37 KB/s total. Negligible.
@@ -45,24 +46,33 @@ Tick pipeline (50 ms absolute cadence via timerfd):
 2. Move all alive: f32 normalize + clamp (skip dir==0, ~20%).
    `-ffp-contract=off`, never `-ffast-math` (referee allows 0.01/tick).
 3. Hotspot advance on `tick%1200==0`; queue HOTSPOT reliably to all.
-4. Counting-sort grid (400×400, 25u) + encode-once 13 B STATE records.
-5. Fan-out per viewer: circle-clipped row scan; near ≤50 every tick; far
-   50–155 on `(tick+id)%4`; enter ≤150 (+INFO reliable), leave >155;
-   flags-changed always sent. Reliable first, STATE, TICK_END; `seg/nseg`
-   over snapshot-only datagrams (zero-padded, equal-size for GSO).
+4. Counting-sort grid (400×400, 25u cells; u16 slots, assert N < 65535) +
+   encode-once 13 B STATE records.
+5. Fan-out per viewer, every tick: recheck visible set (near ≤50 records +
+   leave detect) + near-cell scan for new ≤50 enters (skip visible via
+   gen-stamp). Full circle scan only on the viewer's `(tick+id)%4` turn:
+   far 50–155 records, far enters ≤150 (+INFO reliable, same tick —
+   detect+send coincide, no pending-INFO retraction), far leaves >155.
+   Flags-changed always sent. Reliable (FULL backlog drain — an INFO storm
+   MUST NOT delay RESULT past its 2-tick deadline), then STATE, then
+   TICK_END; `seg/nseg` over snapshot-only datagrams, segments ordered
+   largest-first so GSO needs no padding (last may be short).
 6. `sendmmsg` per port per thread (one entry = one player's GSO bundle).
 7. Sweep: 5 s timeouts, resend unacked >5 ticks inside next snapshot,
    kill >512 KB backlogs.
 
-Data: SoA players; per-port open-address addr→session tables; tiny OOO
-arrays; FIFO unacked queues (cumulative ack → O(1) pop); per-thread arenas
-(no malloc in tick); gen-stamp visible-set diffs; plain id counter
-(creation on tick thread only); 17 B names validated once.
+Data: SoA players; u16 slots in grid items + visible lists (halves scan/diff
+traffic); per-port open-address addr→session tables; tiny OOO arrays; FIFO
+unacked queues (cumulative ack → O(1) pop); per-thread arenas (no malloc in
+tick); gen-stamp visible-set diffs; plain id counter (creation on tick
+thread only); 17 B names validated once; strided shard assignment (slot%n).
 
-Transport: stateless SipHash cookies (10 s epoch), DF bit
-(`IP_PMTUDISC_DO`), big socket buffers, RX-side 256 pkt/256 KB per-tick
-caps, HELLO-within-5 s. Target: ~1.8 KB/tick → ~36 KB/s, ~40 dgrams/s
-per player (budget: 100 KB/100).
+Transport: dual-stack v6 sockets (v6only=0, 16 FDs, v4+v6 safe); stateless
+SipHash cookies (10 s epoch); DF bit (`IP_PMTUDISC_DO`); SO_SNDBUF 32 MB,
+SO_RCVBUF 8–16 MB; EAGAIN/ENOBUFS → count + drop (reliable state stays
+queued, never lost); RX-side 256 pkt/256 KB per-tick caps; HELLO-within-5 s;
+SO_RXQ_OVFL for RX-drop visibility. Target: ~1.8 KB/tick → ~36 KB/s,
+~40 dgrams/s per player (budget: 100 KB/100).
 
 Game hooks: flags composer in encode loop; GRAB/CLAIM/CHAT/LEADERBOARD
 handlers on tick thread (human-rate; GRAB scans requester's visible list,
@@ -74,22 +84,30 @@ O(visible)); territory 64×64 bytes; ore hash O(1).
 
 Open world (clamp-only movement, trivial LAYER); 2D uniform spawn (thins
 the 60% non-swarmers permanently); snapshot-only sends; viewer (not
-region) sharding; SoA + arenas + zero allocs in tick; staggered far ring;
-150/155 hysteresis; encode-once records; zero-pad GSO segments; sendmmsg +
-recvmmsg; stateless cookies; `-ffp-contract=off`, `-O3 -march=native`
-(scoring box builds get Ice Lake AVX512); DF bit; big buffers;
-slow-client kill; resend-in-snapshot; timerfd cadence; RX rate caps; SPSC
-rings; single RNG + plain id counter on tick thread; stopped-player skip;
-event-only extensions; flags-encoded state; deterministic lazy content;
-visible-set-as-viewers for game-local broadcasts; on-demand leaderboard.
+region) sharding, strided (slot%n); SoA + arenas + zero allocs in tick;
+u16 slots; staggered far ring + staggered FULL scans (near recheck every
+tick, circle 1-in-4 — ~2–3× fewer cell visits than reference's 9×9);
+150/155 hysteresis; encode-once records; GSO largest-first (no padding);
+sendmmsg + recvmmsg; full reliable drain per snapshot (RESULT latency
+proof under INFO storms); stateless cookies; dual-stack sockets; DF bit;
+big buffers; slow-client kill; resend-in-snapshot; timerfd cadence; RX
+rate caps; SPSC rings; single RNG + plain id counter on tick thread;
+integer odds mapping (multiply-high, not f64); stopped-player skip;
+`-ffp-contract=off`, `-O3 -march=native -flto`; event-only extensions;
+flags-encoded state; deterministic lazy content (32-bit C/JS hash);
+no-depletion ore + per-player cell ring; visible-set-as-viewers for
+game-local broadcasts; on-demand leaderboard; `STATS=1` phase timings
+(default off, zero per-tick logging); `SEED` env for deterministic debug;
+run.sh: `ulimit -c 0`, no RT assumptions (unprivileged).
 
 ### Proposed (measure before/after, keep log)
 
 Sender threads vs direct send; RX 2 vs 4; fan-out 4/5/6; grid cell 25 vs
-50; AVX512 distance kernel; LTO/PGO; GSO vs plain mmsg A/B; io_uring
+50 vs 100; AVX512 distance kernel; GSO vs plain mmsg A/B; io_uring
 send/recv vs epoll+mmsg; mmsg batch sizes; CPU pinning layouts; claim
 broadcast scope; leaderboard scan vs heap; `-march=x86-64-v4` pinned vs
-native.
+native; incremental-visibility recheck tuning (recheck-all vs near-only
+on off-turns); SO_RCVBUF 8 vs 16 MB.
 
 ### Rejected (with reason)
 
@@ -101,7 +119,22 @@ presence-based territory (bots flip cells); teleports/knockback/slow
 (break movement checks); region sharding (hotspot defeats it); full asm
 (memory-bound); per-viewer bitmaps (30 MB); TCP; kernel bypass (banned);
 io_uring provided buffers (rejected on 6.8.0-142, prior evidence);
-jemalloc (no steady-state malloc to fix).
+jemalloc (no steady-state malloc to fix); PGO (cannot profile on the
+scoring box at build time); busy-poll (burns CPU, RX latency irrelevant —
+inputs apply next tick anyway); shared reliable segments (HOTSPOT is
+1/60 s; 300 KB memcpy ≈ 30 µs); quantized distance prefilter (threshold
+risk, branch cost); THP/mold/RT priority (no measurable need); GRO
+(small unrelated datagrams).
+
+## 6. Risks
+
+- Cost is SUPERLINEAR in N at fixed hotspot area: more swarmers = denser
+  crush = more visible each. Linear scaling is the design; nothing legal
+  fixes density. Size headroom accordingly.
+- Hotspot-jump INFO storms: full-drain snapshots spike bandwidth ~600 MB/s
+  for a tick every 60 s. Within NIC budget; verify under load.
+- GSO/AVX512 paths only exist on x86-64; guard with `#ifdef`/runtime
+  checks so ARM dev builds and CI stay green.
 
 ## 4. Client (web/)
 
