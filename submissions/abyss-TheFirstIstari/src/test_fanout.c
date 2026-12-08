@@ -23,7 +23,7 @@ typedef struct {
     uint32_t leaves[512]; int nleave;
     struct { uint32_t id; float x, y; } recs[2048]; int nrec;
     uint32_t rec_tick;
-    int has_te, te_ok, te_seg;
+    int has_te, te_ok, te_seg, nte;
 } snap_t;
 
 static int info_cb(uint8_t op, const uint8_t *pl, size_t n, void *ctx) {
@@ -104,6 +104,7 @@ static int drain_cli(int sock, snap_t *s, uint32_t tick, float vx, float vy) {
                 if (rd_u32(&r, &tt) && rd_u32(&r, &sq) && rd_f32(&r, &x) &&
                     rd_f32(&r, &y) && rd_u8(&r, &f) && rd_u8(&r, &l) && rd_done(&r)) {
                     s->has_te = 1;
+                    s->nte++;
                     s->te_ok = (tt == tick && x == vx && y == vy);
                     s->te_seg = seg;
                 }
@@ -117,6 +118,14 @@ static int drain_cli(int sock, snap_t *s, uint32_t tick, float vx, float vy) {
     if (s->has_te && s->te_seg != s->nseg - 1)
         CHECK(0, "TICK_END in seg %d of %d (must be last)", s->te_seg, s->nseg);
     return nd;
+}
+static void flush_sock(int sock) { // discard loopback-delayed leftovers
+    uint8_t d[2048];
+    for (;;) {
+        struct pollfd pfd = {sock, POLLIN, 0};
+        if (poll(&pfd, 1, 10) <= 0) break;
+        if (recv(sock, d, sizeof d, 0) <= 0) break;
+    }
 }
 
 static int has_id(uint32_t *a, int n, uint32_t id) {
@@ -248,6 +257,19 @@ int main(void) {
     CHECK(snap.has_te && snap.te_ok, "D tick_end");
     check_vis_uniq(&s, A, 11); check_vis_uniq(&s, D, 11);
     CHECK(fan_w_viewers(w) == 3 * 10 + 3 + 3, "viewers %llu", (unsigned long long)fan_w_viewers(w));
+    // multi-shard: 4 workers serve A/C/D (ports 0/2/1) exactly once
+    fan_w_t *w2[4];
+    for (int i = 0; i < 4; i++) w2[i] = fan_w_new();
+    flush_sock(ca_sock); flush_sock(cc_sock); flush_sock(cd_sock);
+    fan_build(&s);
+    for (int i = 0; i < 4; i++) fan_shard(w2[i], &s, 12, i, 4, fds);
+    drain_cli(ca_sock, &snap, 12, 5000, 5000);
+    CHECK(snap.nte == 1, "A served once (%d)", snap.nte);
+    drain_cli(cc_sock, &snap, 12, 9000, 9000);
+    CHECK(snap.nte == 1, "C served once (%d)", snap.nte);
+    drain_cli(cd_sock, &snap, 12, 5010, 5010);
+    CHECK(snap.nte == 1, "D served once (%d)", snap.nte);
+    for (int i = 0; i < 4; i++) fan_w_free(w2[i]);
 
     for (int i = 0; i < 16; i++) close(fds[i]);
     close(ca_sock); close(cb_sock); close(cc_sock); close(cd_sock);

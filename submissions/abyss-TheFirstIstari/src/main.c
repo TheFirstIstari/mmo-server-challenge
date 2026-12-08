@@ -38,8 +38,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "N_RX must divide 16\n");
         return 2;
     }
-    if (cfg.n_fan < 1 || cfg.n_fan > 32) {
-        fprintf(stderr, "N_FAN out of range\n");
+    if (cfg.n_fan < 1 || cfg.n_fan > 16 || 16 % cfg.n_fan) {
+        fprintf(stderr, "N_FAN must divide 16\n");
         return 2;
     }
     fprintf(stderr, "abyss: ports %d-%d seed %llu rx=%d fan=%d\n",
