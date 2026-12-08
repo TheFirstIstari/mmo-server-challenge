@@ -259,16 +259,17 @@ static inline void scan_emit_full(scan_ctx_t *c, uint32_t k) {
     }
 }
 // Partial turn: near records for all found; new near players get INFO +
-// vis_add immediately (INFO-before-first-position holds). Membership test
-// is the viewer's kept generation tag (set on fulls, reset on join);
-// due-walk removes invalidate stamps so re-enters re-INFO correctly.
+// vis_add immediately (INFO-before-first-position holds). The stamp array is
+// shared across viewers, so the partial prestamps its own set with a fresh
+// tag first (like the full) — persisting tags across viewers reads back
+// other viewers' marks and duplicates the visible set without bound.
 static inline void scan_emit_near(scan_ctx_t *c, uint32_t k) {
     fan_w_t *w = c->w;
     uint16_t q = g_items[k];
     if (q == c->v) return;
     uint32_t id = g_id[k];
-    if (w->stamp[q] != (c->s->vis_gen[c->v] | id)) {
-        w->stamp[q] = c->s->vis_gen[c->v] | id;
+    if (w->stamp[q] != (c->kept | id)) {
+        w->stamp[q] = c->kept | id;
         PUSH(w->recs, w->recs_cap, c->nrec, q);
         PUSH(w->infos, w->infos_cap, c->ninfo, q);
         vis_add(c->w, c->s, c->v, q);
@@ -334,7 +335,6 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         }
         c.was = w->tag << 32;
         c.kept = (w->tag + 1) << 32;
-        s->vis_gen[v] = c.kept;
         visent_t *vis = s->vis[v];
         uint32_t vn = s->vis_n[v];
         for (uint32_t i = 0; i < vn; i++)
@@ -350,9 +350,22 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         s->vis_n[v] = (uint16_t)vn;
     } else {
         // 1. near records for all found; 2. due-quarter walk (far only).
-        scan_circle(&c);
+        // Prestamp the set first: the stamp array is shared across viewers,
+        // so membership must be marked fresh (same reason as the full).
+        w->tag += 2; // += 2 like the full: the full's kept (= tag+1) also
+        // consumes a value, so += 1 could reuse a live tag (false match).
+        if (w->tag < 2) {
+            memset(w->stamp, 0, (size_t)w->stamp_cap * sizeof *w->stamp);
+            w->tag = 2;
+        }
+        c.kept = w->tag << 32;
         visent_t *vis = s->vis[v];
         uint32_t vn = s->vis_n[v];
+        for (uint32_t i = 0; i < vn; i++)
+            w->stamp[vis[i].slot] = c.kept | vis[i].id;
+        scan_circle(&c);
+        vis = s->vis[v]; // vis_add may have reallocated
+        vn = s->vis_n[v];
         for (uint32_t i = 0; i < vn;) {
             uint32_t eid = vis[i].id;
             if (((tick + eid) & 3) != 0) { i++; continue; } // gated on the

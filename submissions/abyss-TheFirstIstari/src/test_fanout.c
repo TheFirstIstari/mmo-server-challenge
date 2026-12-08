@@ -129,6 +129,11 @@ static int has_rec(snap_t *s, uint32_t id) {
         if (s->recs[i].id == id) return 1;
     return 0;
 }
+static void check_vis_uniq(sim_t *s, uint16_t v, uint32_t t) {
+    for (uint32_t i = 0; i < s->vis_n[v]; i++)
+        for (uint32_t j = i + 1; j < s->vis_n[v]; j++)
+            CHECK(s->vis[v][i].slot != s->vis[v][j].slot, "dup vis v=%u t=%u", v, t);
+}
 static int mksock(struct sockaddr_in *addr) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) die("socket\n");
@@ -210,6 +215,7 @@ int main(void) {
         CHECK(snap.has_te, "B tick_end t=%u", t);
         drain_cli(cc_sock, &snap, t, 5100, 5100);
         CHECK(snap.has_te, "C tick_end t=%u", t);
+        check_vis_uniq(&s, A, t); check_vis_uniq(&s, B, t); check_vis_uniq(&s, C, t);
     }
     // move C away: partial t=10 (C not due) keeps it, full t=11 leaves it
     s.xs[C] = 9000; s.ys[C] = 9000;
@@ -232,6 +238,7 @@ int main(void) {
     CHECK(has_id(snap.infos, snap.ninfo, 4) && has_rec(&snap, 4), "INFO new D");
     drain_cli(cd_sock, &snap, 11, 5010, 5010);
     CHECK(snap.has_te && snap.te_ok, "D tick_end");
+    check_vis_uniq(&s, A, 11); check_vis_uniq(&s, D, 11);
     CHECK(fan_w_viewers(w) == 3 * 10 + 3 + 3, "viewers %llu", (unsigned long long)fan_w_viewers(w));
 
     for (int i = 0; i < 16; i++) close(fds[i]);

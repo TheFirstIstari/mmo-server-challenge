@@ -32,7 +32,6 @@ typedef struct {
     session_t **sess;
     // visible sets (fan-out owned, allocated here)
     visent_t **vis;
-    uint64_t *vis_gen; // last full's kept tag (partial near-enter checks)
     uint16_t *vis_n, *vis_cap;
     // slots
     uint16_t *free;
