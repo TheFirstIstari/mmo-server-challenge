@@ -258,11 +258,22 @@ static inline void scan_emit_full(scan_ctx_t *c, uint32_t k) {
         vis_add(c->w, c->s, c->v, q);
     }
 }
-// Partial turn: records for every near player. No dedup needed: the due
-// walk below emits far records only, and INFO/enters wait for the full.
+// Partial turn: near records for all found; new near players get INFO +
+// vis_add immediately (INFO-before-first-position holds). Membership test
+// is the viewer's kept generation tag (set on fulls, reset on join);
+// due-walk removes invalidate stamps so re-enters re-INFO correctly.
 static inline void scan_emit_near(scan_ctx_t *c, uint32_t k) {
+    fan_w_t *w = c->w;
     uint16_t q = g_items[k];
     if (q == c->v) return;
+    uint32_t id = g_id[k];
+    if (w->stamp[q] != (c->s->vis_gen[c->v] | id)) {
+        w->stamp[q] = c->s->vis_gen[c->v] | id;
+        PUSH(w->recs, w->recs_cap, c->nrec, q);
+        PUSH(w->infos, w->infos_cap, c->ninfo, q);
+        vis_add(c->w, c->s, c->v, q);
+        return;
+    }
     PUSH(c->w->recs, c->w->recs_cap, c->nrec, q);
 }
 
@@ -323,6 +334,7 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         }
         c.was = w->tag << 32;
         c.kept = (w->tag + 1) << 32;
+        s->vis_gen[v] = c.kept;
         visent_t *vis = s->vis[v];
         uint32_t vn = s->vis_n[v];
         for (uint32_t i = 0; i < vn; i++)
@@ -349,6 +361,7 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
             uint32_t id = h->id;
             if (!id || id != eid) { // gone or slot reused: LEAVE (no enter:
                 PUSH(w->leaves, w->leaves_cap, nleave, eid); // the full enters)
+                w->stamp[q] = 0; // invalidate: re-enters must re-INFO
                 vis[i] = vis[--vn];
                 continue;
             }
@@ -356,6 +369,7 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
             float d2 = dx * dx + dy * dy;
             if (d2 > KEEP * KEEP) {
                 PUSH(w->leaves, w->leaves_cap, nleave, eid);
+                w->stamp[q] = 0; // invalidate: re-enters must re-INFO
                 vis[i] = vis[--vn];
                 continue;
             }

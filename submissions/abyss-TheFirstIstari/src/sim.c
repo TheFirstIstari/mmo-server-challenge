@@ -20,7 +20,7 @@ void sim_free(sim_t *s) {
     free(s->dxs); free(s->dys); free(s->move_seq); free(s->flags);
     free(s->layers); free(s->use_last); free(s->use_total); free(s->names);
     free(s->nlen); free(s->hot);
-    free(s->sess); free(s->vis); free(s->vis_n); free(s->vis_cap);
+    free(s->sess); free(s->vis); free(s->vis_gen); free(s->vis_n); free(s->vis_cap);
     free(s->free);
     memset(s, 0, sizeof *s);
 }
@@ -36,7 +36,7 @@ static int sim_grow(sim_t *s) {
     G(use_last, int32_t); G(use_total, uint64_t);
     { char *p = realloc(s->names, (size_t)cap * 17); if (!p) { return 0; } s->names = p; }
     G(nlen, uint8_t); G(hot, phot_t);
-    G(sess, session_t *); G(vis, visent_t *);
+    G(sess, session_t *); G(vis, visent_t *); G(vis_gen, uint64_t);
     G(vis_n, uint16_t); G(vis_cap, uint16_t);
 #undef G
     memset(s->alive + s->cap, 0, cap - s->cap);
@@ -74,6 +74,7 @@ uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y
     s->nlen[slot] = (uint8_t)strlen(s->names + (size_t)slot * 17);
     s->sess[slot] = sess;
     s->vis_n[slot] = 0;
+    s->vis_gen[slot] = 0; // stale kept tags must not match (fresh occupant)
     if (!s->vis[slot]) { // (reused slots keep a freed NULL; see remove)
         s->vis[slot] = malloc(16 * sizeof(visent_t));
         s->vis_cap[slot] = s->vis[slot] ? 16 : 0;

@@ -203,8 +203,8 @@ int main(void) {
         // t=7 is full but C is far and not due.
         int want_c = (t == 3 || t == 5 || t == 9);
         CHECK(has_rec(&snap, 3) == want_c, "A sees C t=%u", t);
-        if (t == 3) CHECK(has_id(snap.infos, snap.ninfo, 2), "INFO B t3");
-        if (t == 3) CHECK(has_id(snap.infos, snap.ninfo, 3), "INFO C t3");
+        if (t == 0) CHECK(has_id(snap.infos, snap.ninfo, 2), "INFO B t0 (near immediate)");
+        if (t == 3) CHECK(has_id(snap.infos, snap.ninfo, 3), "INFO C t3 (far on full)");
         if (t == 5) CHECK(snap.ndgram >= 3, "multi-dgram %d", snap.ndgram);
         drain_cli(cb_sock, &snap, t, 5020, 5020);
         CHECK(snap.has_te, "B tick_end t=%u", t);
