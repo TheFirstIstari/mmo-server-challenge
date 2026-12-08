@@ -96,6 +96,9 @@ struct fan_w {
     uint64_t bytes, dgrams, viewers, drops, t_scan, t_pack, t_send, content, grows;
     uint64_t rel_big, rel_max; // snapshots with rel_bytes > 16KB; max rel_bytes
     uint64_t t_pack2; // pieces+plan+emit (t_pack is now framing+queue only)
+#ifdef FAN_INSTR
+    uint64_t t_filt, t_emit, t_due, t_ret, n_cand, n_due, n_duehit;
+#endif
 };
 
 fan_w_t *fan_w_new(void) {
@@ -130,6 +133,12 @@ uint64_t fan_w_grows(fan_w_t *w) { return w->grows; }
 uint64_t fan_w_relbig(fan_w_t *w) { return w->rel_big; }
 uint64_t fan_w_relmax(fan_w_t *w) { return w->rel_max; }
 uint64_t fan_w_tpack2(fan_w_t *w) { return w->t_pack2; }
+#ifdef FAN_INSTR
+fan_instr_t fan_w_instr(fan_w_t *w) {
+    return (fan_instr_t){w->t_filt, w->t_emit, w->t_due, w->t_ret, w->n_cand,
+                         w->n_due, w->n_duehit};
+}
+#endif
 static int stats_on(void) {
     static int st = -1;
     if (st < 0) {
@@ -320,13 +329,23 @@ static void scan_circle(scan_ctx_t *c) {
         uint32_t b = g_start[cy * GRID + cx0], e = g_start[cy * GRID + cx1 + 1];
         for (uint32_t s = b; s < e; s += 1024) {
             uint32_t m = s + 1024 < e ? s + 1024 : e;
+#ifdef FAN_INSTR
+            uint64_t f0 = now_ns();
+#endif
             uint32_t n = scan_filter(px, py, s, m, vx, vy, lim2, cand);
+#ifdef FAN_INSTR
+            uint64_t f1 = now_ns();
+            c->w->t_filt += f1 - f0; c->w->n_cand += n;
+#endif
             if (c->full)
                 for (uint32_t k = 0; k < n; k++) scan_emit_full(c, cand[k]);
             else if (c->skip)
                 for (uint32_t k = 0; k < n; k++) scan_emit_skip(c, cand[k]);
             else
                 for (uint32_t k = 0; k < n; k++) scan_emit_near(c, cand[k]);
+#ifdef FAN_INSTR
+            c->w->t_emit += now_ns() - f1;
+#endif
         }
     }
 }
@@ -364,11 +383,17 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         scan_circle(&c);
         vis = s->vis[v]; // vis_add may have reallocated
         vn = s->vis_n[v]; // enters stamped kept above: retained
+#ifdef FAN_INSTR
+        uint64_t r0 = now_ns();
+#endif
         for (uint32_t i = 0; i < vn;) {
             if (w->stamp[vis[i].slot] == (c.kept | vis[i].id)) { i++; continue; }
             PUSH(w->leaves, w->leaves_cap, nleave, vis[i].id);
             vis[i] = vis[--vn];
         }
+#ifdef FAN_INSTR
+        w->t_ret += now_ns() - r0;
+#endif
         s->vis_n[v] = (uint16_t)vn;
     } else {
         // Steady state (no joins in 4+ ticks): no enters are possible (see
@@ -392,9 +417,16 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         scan_circle(&c);
         visent_t *vis = s->vis[v]; // vis_add may have reallocated
         uint32_t vn = s->vis_n[v];
+#ifdef FAN_INSTR
+        uint64_t d0 = now_ns();
+        w->n_due += vn;
+#endif
         for (uint32_t i = 0; i < vn;) {
             uint32_t eid = vis[i].id;
             if (((tick + eid) & 3) != 0) { i++; continue; } // gated on the
+#ifdef FAN_INSTR
+            w->n_duehit++;
+#endif
             uint16_t q = vis[i].slot; // entered id: sequential, no hot load
             const phot_t *h = &s->hot[q];
             uint32_t id = h->id;
@@ -416,6 +448,9 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
                 PUSH(w->recs, w->recs_cap, c.nrec, q);
             i++;
         }
+#ifdef FAN_INSTR
+        w->t_due += now_ns() - d0;
+#endif
         s->vis_n[v] = (uint16_t)vn;
     }
     uint64_t tv1 = tv0 ? now_ns() : 0;

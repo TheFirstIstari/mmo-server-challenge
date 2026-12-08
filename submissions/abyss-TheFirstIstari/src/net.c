@@ -316,6 +316,9 @@ int net_run(cfg_t *cfg) {
             last_stat = t3;
             uint64_t txb = 0, txd = 0, txdrop = 0, psc = 0, ppk = 0, ppk2 = 0, psd = 0, ctx = 0, grw = 0;
             uint64_t rbig = 0, rmax = 0;
+#ifdef FAN_INSTR
+            fan_instr_t fi = {0};
+#endif
             for (int i = 0; i < n.n_fan; i++) {
                 txb += fan_w_bytes(n.fanw[i]);
                 txd += fan_w_dgrams(n.fanw[i]);
@@ -328,6 +331,11 @@ int net_run(cfg_t *cfg) {
                 grw += fan_w_grows(n.fanw[i]);
                 rbig += fan_w_relbig(n.fanw[i]);
                 if (fan_w_relmax(n.fanw[i]) > rmax) rmax = fan_w_relmax(n.fanw[i]);
+#ifdef FAN_INSTR
+                fan_instr_t g = fan_w_instr(n.fanw[i]);
+                fi.filt += g.filt; fi.emit += g.emit; fi.due += g.due; fi.ret += g.ret;
+                fi.cand += g.cand; fi.dscan += g.dscan; fi.dhit += g.dhit;
+#endif
             }
             double nt = (double)(tick - last_ptick ? tick - last_ptick : 1);
             uint64_t blobm = udp_stat_blobm();
@@ -343,6 +351,17 @@ int net_run(cfg_t *cfg) {
                     (unsigned long long)(grw - last_grw) / (unsigned long long)nt,
                     (unsigned long long)(blobm - last_blobm) / (unsigned long long)nt,
                     (unsigned long long)rbig, (unsigned long long)rmax >> 10);
+#ifdef FAN_INSTR
+            fprintf(stderr,
+                    "  instr filt=%.1fms emit=%.1fms due=%.1fms ret=%.1fms cand=%.1fM duescan=%.1fM duehit=%.1fM\n",
+                    fi.filt / 1e6 / (double)(tick ? tick : 1) / n.n_fan,
+                    fi.emit / 1e6 / (double)(tick ? tick : 1) / n.n_fan,
+                    fi.due / 1e6 / (double)(tick ? tick : 1) / n.n_fan,
+                    fi.ret / 1e6 / (double)(tick ? tick : 1) / n.n_fan,
+                    fi.cand / 1e6 / (double)(tick ? tick : 1) / n.n_fan,
+                    fi.dscan / 1e6 / (double)(tick ? tick : 1) / n.n_fan,
+                    fi.dhit / 1e6 / (double)(tick ? tick : 1) / n.n_fan);
+#endif
             last_ptick = tick; last_psc = psc; last_ppk = ppk; last_psd = psd;
             last_grw = grw; last_blobm = blobm; last_ppk2 = ppk2;
         }

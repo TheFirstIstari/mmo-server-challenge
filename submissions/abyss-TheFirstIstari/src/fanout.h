@@ -27,3 +27,7 @@ uint64_t fan_w_grows(fan_w_t *w);
 uint64_t fan_w_relbig(fan_w_t *w);
 uint64_t fan_w_relmax(fan_w_t *w);
 uint64_t fan_w_tpack2(fan_w_t *w);
+#ifdef FAN_INSTR
+typedef struct { uint64_t filt, emit, due, ret, cand, dscan, dhit; } fan_instr_t;
+fan_instr_t fan_w_instr(fan_w_t *w);
+#endif
