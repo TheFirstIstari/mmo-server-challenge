@@ -199,10 +199,11 @@ int main(void) {
         drain_cli(ca_sock, &snap, t, 5000, 5000);
         CHECK(snap.has_te && snap.te_ok, "A tick_end t=%u", t);
         CHECK(has_rec(&snap, 2), "A sees B t=%u", t);
-        // C enters on A's viewer-stagger turn (t=3), then target turns (5,9)
+        // C enters on A's first full (t=3), then target turns (5,9);
+        // t=7 is full but C is far and not due.
         int want_c = (t == 3 || t == 5 || t == 9);
         CHECK(has_rec(&snap, 3) == want_c, "A sees C t=%u", t);
-        if (t == 0) CHECK(has_id(snap.infos, snap.ninfo, 2), "INFO B t0");
+        if (t == 3) CHECK(has_id(snap.infos, snap.ninfo, 2), "INFO B t3");
         if (t == 3) CHECK(has_id(snap.infos, snap.ninfo, 3), "INFO C t3");
         if (t == 5) CHECK(snap.ndgram >= 3, "multi-dgram %d", snap.ndgram);
         drain_cli(cb_sock, &snap, t, 5020, 5020);
@@ -210,14 +211,14 @@ int main(void) {
         drain_cli(cc_sock, &snap, t, 5100, 5100);
         CHECK(snap.has_te, "C tick_end t=%u", t);
     }
-    // move C away: LEAVE same tick (recheck runs every tick)
+    // move C away: partial t=10 (C not due) keeps it, full t=11 leaves it
     s.xs[C] = 9000; s.ys[C] = 9000;
     fan_build(&s);
     fan_shard(w, &s, 10, 0, 1, fds);
     drain_cli(ca_sock, &snap, 10, 5000, 5000);
-    CHECK(has_id(snap.leaves, snap.nleave, 3) && !has_rec(&snap, 3), "LEAVE C");
+    CHECK(!has_id(snap.leaves, snap.nleave, 3), "LEAVE C waits for due");
     CHECK(snap.ndgram >= 3, "storm resend t10 (%d)", snap.ndgram);
-    // slot reuse: remove B, add D (reuses slot) -> LEAVE old id, INFO new
+    // slot reuse: remove B, add D (reuses slot); t=11 is A's full turn
     sim_remove(&s, B);
     float dx, dy; uint32_t did;
     uint16_t D = sim_add(&s, &sd, "D", &dx, &dy, &did);
@@ -226,6 +227,7 @@ int main(void) {
     fan_build(&s);
     fan_shard(w, &s, 11, 0, 1, fds);
     drain_cli(ca_sock, &snap, 11, 5000, 5000);
+    CHECK(has_id(snap.leaves, snap.nleave, 3) && !has_rec(&snap, 3), "LEAVE C");
     CHECK(has_id(snap.leaves, snap.nleave, 2), "LEAVE old B");
     CHECK(has_id(snap.infos, snap.ninfo, 4) && has_rec(&snap, 4), "INFO new D");
     drain_cli(cd_sock, &snap, 11, 5010, 5010);

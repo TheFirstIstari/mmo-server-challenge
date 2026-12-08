@@ -1,24 +1,45 @@
-# ABYSS — night-ocean MMO (C server)
+# ABYSS — night-ocean MMO
 
-Dive crews harvest glowing plankton on a night ocean. The thermal vent
-(hotspot) erupts every 60 s — whoever crowds it harvests triple. Siphon
-rivals, stake buoy zones, watch the leaderboard.
+Dive crews harvest glowing plankton on a night ocean. Every 60 s the thermal
+vent erupts somewhere new — whoever crowds it harvests triple. Siphon rivals
+for their ore, stake buoy zones for your crew, watch the atlas.
 
-**Controls:** WASD move · T harvest (USE) · E siphon · Q stake · Tab atlas ·
-Enter sonar chat. (Full client lands in M3; M1 ships a minimal canvas.)
+**Controls:** WASD / arrows move · T harvest (USE) · E siphon (steal 10%
+ore from a nearby rival, 5 s victim cooldown; knockout drops half + stuns)
+· Q stake your zone for your crew (100 ore) · Tab atlas (top 10) · Enter
+sonar chat with nearby divers. Crews, hull, stun and harvest tier all show
+in your lamp color and pips; the vent glows on the water from anywhere.
+
+**Rules in short:** 4 crews (round-robin on join); plankton nodes are a
+deterministic lattice (30% of 50-unit cells per 6 s epoch, ×3 inside the
+vent, ×2 on your crew's staked zones); siphoning drains hull (3 hits knock
+you out); mythic harvests hit the global feed (throttled).
 
 ## Stack
 
-C (gnu11), single `gcc` build, no dependencies beyond libc+pthreads.
-2 RX threads (epoll + recvmmsg) → 1 tick thread → 5 fan-out threads
-(`sendmmsg` + UDP GSO, direct per port).
+C (gnu11), single `gcc` build, no dependencies beyond libc + pthreads + libm.
+2 RX threads (epoll + recvmmsg, 8 ports each) → SPSC rings → 1 tick thread
+(inputs, movement, USE, grid, cadence) → 8 fan-out workers (viewer shards,
+`sendmmsg` + UDP GSO, direct per port). Open world, no terrain file.
 
 ## Optimizations
 
-Open world (clamp-only movement); 2D uniform spawn; snapshot-only sends;
-viewer-sharded fan-out with staggered full scans (near recheck every tick,
-circle 1-in-4); u16 slots; SoA + arenas, zero tick mallocs; encode-once
-STATE records; GSO largest-first; full reliable drain per snapshot;
-stateless cookies; event-only game extensions (bots cost ~nothing).
+- Full/partial visibility: each viewer fully recomputes its set every 4th
+  tick (was/kept generation stamps, no separate membership), other ticks do
+  the near ring plus the due quarter of the set; far records go out exactly
+  on the target's 5 Hz phase — the floor the rules allow.
+- Tick-fresh `hot[]` STATE records (id/x/y/flags in one cache line):
+  the visibility walk reads one line per entry, and STATE encodes via
+  13-byte copies with zero per-record branches.
+- Vector distance filter (AVX-512 compressstore, AVX2, scalar fallback),
+  counting-sort grid (25u cells), u16 slots, strided viewer sharding.
+- Snapshot-only sends: reliable (full drain first, so INFO storms never
+  delay RESULT past its 2-tick deadline), then STATE, then TICK_END last;
+  GSO bundles padded in build order; slow clients dropped past 512 KB.
+- Stateless handshake cookies, dual-stack sockets, 4 Hz RX sweeps, per-tick
+  arenas (zero steady-state mallocs), integer odds mapping.
+- Event-only game extensions: crews/ore/vent visuals derive client-side
+  from positions + flags + deterministic hashes, so bots cost ~nothing
+  beyond one small personal reply per harvest.
 
-See `openspec/` on the fork (not in this folder) for the full design.
+Full design notes live in `openspec/` on the fork (not in this folder).

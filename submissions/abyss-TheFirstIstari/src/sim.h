@@ -14,8 +14,9 @@
 typedef struct { uint16_t slot; uint16_t _pad; uint32_t id; } visent_t;
 
 // Tick-fresh STATE source: first 13 bytes ARE the wire record (id,x,y,flags).
+// id == 0 iff the slot is dead: the fan-out recheck reads hot[] only, so one
+// cache line per visible entry instead of four (alive/ids/xs/ys).
 typedef struct { uint32_t id; float x, y; uint8_t flags, _p[3]; } phot_t;
-
 typedef struct {
     // hot SoA, indexed by slot
     uint8_t *alive;

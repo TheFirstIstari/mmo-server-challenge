@@ -12,7 +12,7 @@ static int env_int(const char *k, int dflt) {
 }
 
 int main(int argc, char **argv) {
-    cfg_t cfg = {.port_base = 7000, .seed = 1, .rng_seed = 0, .n_rx = 2, .n_fan = 5, .stats = 0};
+    cfg_t cfg = {.port_base = 7000, .seed = 1, .rng_seed = 0, .n_rx = 2, .n_fan = 8, .stats = 0};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) {
             cfg.port_base = atoi(argv[++i]);
@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
         }
     }
     cfg.n_rx = env_int("N_RX", 2);
-    cfg.n_fan = env_int("N_FAN", 5);
+    cfg.n_fan = env_int("N_FAN", 8);
     cfg.stats = env_int("STATS", 0);
     const char *es = getenv("SEED");
     if (es) {

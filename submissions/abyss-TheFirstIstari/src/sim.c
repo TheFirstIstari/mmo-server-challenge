@@ -41,6 +41,7 @@ static int sim_grow(sim_t *s) {
 #undef G
     memset(s->alive + s->cap, 0, cap - s->cap);
     memset(s->vis + s->cap, 0, (size_t)(cap - s->cap) * sizeof(visent_t *));
+    memset(s->hot + s->cap, 0, (size_t)(cap - s->cap) * sizeof(phot_t)); // id 0 = dead
     s->cap = cap;
     return 1;
 }
@@ -85,6 +86,7 @@ uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y
 void sim_remove(sim_t *s, uint16_t slot) {
     if (!s->alive[slot]) return;
     s->alive[slot] = 0;
+    s->hot[slot].id = 0; // recheck reads hot only: id 0 = dead
     free(s->vis[slot]);
     s->vis[slot] = NULL; s->vis_n[slot] = s->vis_cap[slot] = 0;
     if (s->sess[slot]) s->sess[slot]->slot = SLOT_NONE;

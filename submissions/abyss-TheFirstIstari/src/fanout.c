@@ -80,7 +80,6 @@ struct fan_w {
     uint8_t slots[DGRAM_SLOTS][DGRAM_MAX];
     uint16_t slot_len[DGRAM_SLOTS];
     uint16_t slot_nrel[DGRAM_SLOTS];
-    uint8_t msg[REL_MAX + 64];
     uint16_t *recs;
     uint32_t recs_cap;
     uint16_t *infos;
@@ -163,13 +162,40 @@ typedef struct {
     sim_t *s;
     uint16_t v;
     float vx, vy;
+    uint32_t tick;
     uint32_t nrec, ninfo;
-    int full; // 0 = near scan (<=50), 1 = full scan (<=150, stagger turn)
+    uint64_t was, kept; // full turns: set mark / keep mark (id in low 32)
+    int full; // 1 = recompute (KEEP radius, was/kept + enters), 0 = near records
 } scan_ctx_t;
-// Vector distance filter: candidate indices with d2 <= lim2. AVX2 on x86
-// (8-wide compare + scalar bit drain, no LUT), scalar elsewhere. Uses
-// separate mul+add (bit-identical to scalar; no FMA contraction surprises).
-#if defined(__x86_64__) && defined(__AVX2__)
+// Vector distance filter: candidate indices with d2 <= lim2. AVX-512
+// (16-wide compare + compressstore), AVX2 (8-wide + bit drain), or scalar.
+// Separate mul+add everywhere (bit-identical; no FMA contraction surprises).
+#if defined(__x86_64__) && defined(__AVX512F__)
+#include <immintrin.h>
+static uint32_t scan_filter(const float *px, const float *py, uint32_t b, uint32_t e,
+                            float vx, float vy, float lim2, uint32_t *cand) {
+    __m512 vx16 = _mm512_set1_ps(vx), vy16 = _mm512_set1_ps(vy);
+    __m512 l2 = _mm512_set1_ps(lim2);
+    __m512i idx = _mm512_add_epi32(_mm512_set1_epi32((int)b),
+                                   _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0));
+    const __m512i step = _mm512_set1_epi32(16);
+    uint32_t n = 0, j = b, e16 = b + ((e - b) & ~15u);
+    for (; j < e16; j += 16) {
+        __m512 dx = _mm512_sub_ps(_mm512_loadu_ps(px + j), vx16);
+        __m512 dy = _mm512_sub_ps(_mm512_loadu_ps(py + j), vy16);
+        __m512 d2 = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
+        __mmask16 m = _mm512_cmp_ps_mask(d2, l2, _CMP_LE_OQ);
+        _mm512_mask_compressstoreu_epi32(cand + n, m, idx);
+        n += (uint32_t)__builtin_popcount((unsigned)m);
+        idx = _mm512_add_epi32(idx, step);
+    }
+    for (; j < e; j++) {
+        float ddx = px[j] - vx, ddy = py[j] - vy;
+        if (ddx * ddx + ddy * ddy <= lim2) cand[n++] = j;
+    }
+    return n;
+}
+#elif defined(__x86_64__) && defined(__AVX2__)
 #include <immintrin.h>
 static uint32_t scan_filter(const float *px, const float *py, uint32_t b, uint32_t e,
                             float vx, float vy, float lim2, uint32_t *cand) {
@@ -204,23 +230,43 @@ static uint32_t scan_filter(const float *px, const float *py, uint32_t b, uint32
     return n;
 }
 #endif
-static inline void scan_emit(scan_ctx_t *c, uint16_t q) {
+// Full turn: was/kept membership (id packed in low 32 detects slot reuse),
+// near-or-due records, AOI enters. k = grid index (ids/coords stream too).
+static inline void scan_emit_full(scan_ctx_t *c, uint32_t k) {
     fan_w_t *w = c->w;
-    if (q == c->v || w->stamp[q] == w->tag) return;
-    w->stamp[q] = w->tag;
-    PUSH(w->recs, w->recs_cap, c->nrec, q);
-    PUSH(w->infos, w->infos_cap, c->ninfo, q);
-    vis_add(c->w, c->s, c->v, q);
+    uint16_t q = g_items[k];
+    if (q == c->v) return;
+    uint32_t id = g_id[k];
+    if (w->stamp[q] == (c->was | id)) {
+        w->stamp[q] = c->kept | id;
+        float dx = g_x[k] - c->vx, dy = g_y[k] - c->vy;
+        if (dx * dx + dy * dy <= NEAR * NEAR || ((c->tick + id) & 3) == 0)
+            PUSH(w->recs, w->recs_cap, c->nrec, q);
+    } else {
+        float dx = g_x[k] - c->vx, dy = g_y[k] - c->vy;
+        if (dx * dx + dy * dy > AOI * AOI) return;
+        w->stamp[q] = c->kept | id;
+        PUSH(w->recs, w->recs_cap, c->nrec, q);
+        PUSH(w->infos, w->infos_cap, c->ninfo, q);
+        vis_add(c->w, c->s, c->v, q);
+    }
+}
+// Partial turn: records for every near player. No dedup needed: the due
+// walk below emits far records only, and INFO/enters wait for the full.
+static inline void scan_emit_near(scan_ctx_t *c, uint32_t k) {
+    uint16_t q = g_items[k];
+    if (q == c->v) return;
+    PUSH(c->w->recs, c->w->recs_cap, c->nrec, q);
 }
 
 // Two passes per row-span (cells in a row are contiguous in the grid):
 // 1. streaming d2 filter (autovectorized) 2. scalar stamp/enter on survivors.
-static void scan_circle(scan_ctx_t *c, float R) {
+static void scan_circle(scan_ctx_t *c) {
+    float R = c->full ? KEEP : NEAR;
     int cy0 = (int)((c->vy - R) / CELL), cy1 = (int)((c->vy + R) / CELL);
     if (cy0 < 0) cy0 = 0;
     if (cy1 > GRID - 1) cy1 = GRID - 1;
-    float lim = c->full ? AOI : NEAR;
-    float lim2 = lim * lim, R2 = R * R;
+    float lim2 = R * R, R2 = R * R;
     float vx = c->vx, vy = c->vy;
     const float *px = g_x, *py = g_y;
     uint32_t cand[1024];
@@ -236,7 +282,10 @@ static void scan_circle(scan_ctx_t *c, float R) {
         for (uint32_t s = b; s < e; s += 1024) {
             uint32_t m = s + 1024 < e ? s + 1024 : e;
             uint32_t n = scan_filter(px, py, s, m, vx, vy, lim2, cand);
-            for (uint32_t k = 0; k < n; k++) scan_emit(c, g_items[cand[k]]);
+            if (c->full)
+                for (uint32_t k = 0; k < n; k++) scan_emit_full(c, cand[k]);
+            else
+                for (uint32_t k = 0; k < n; k++) scan_emit_near(c, cand[k]);
         }
     }
 }
@@ -254,66 +303,60 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         w->stamp = p;
         w->stamp_cap = s->cap;
     }
-    if (++w->tag == 0) {
-        memset(w->stamp, 0, (size_t)w->stamp_cap * sizeof *w->stamp);
-        w->tag = 1;
-    }
     float vx = s->xs[v], vy = s->ys[v];
-    int stagger = ((tick + s->ids[v]) & 3) == 0;
-    scan_ctx_t c = {w, s, v, vx, vy, 0, 0, 0};
+    int is_full = ((tick + s->ids[v]) & 3) == 0;
+    scan_ctx_t c = {w, s, v, vx, vy, tick, 0, 0, 0, 0, is_full};
     uint32_t nleave = 0;
-
-    // 1. recheck visible: leaves, near records, far records on stagger
-    visent_t *vis = s->vis[v];
-    uint32_t vn = s->vis_n[v];
-    for (uint32_t i = 0; i < vn;) {
-        uint16_t q = vis[i].slot;
-        if (!s->alive[q] || s->ids[q] != vis[i].id) {
-            // gone or slot reused: LEAVE the old id, maybe enter the new
+    if (is_full) {
+        // 1. recompute: stamp the set, scan KEEP (kept + enters), retain.
+        w->tag += 2;
+        if (w->tag < 2) {
+            memset(w->stamp, 0, (size_t)w->stamp_cap * sizeof *w->stamp);
+            w->tag = 2;
+        }
+        c.was = w->tag << 32;
+        c.kept = (w->tag + 1) << 32;
+        visent_t *vis = s->vis[v];
+        uint32_t vn = s->vis_n[v];
+        for (uint32_t i = 0; i < vn; i++)
+            w->stamp[vis[i].slot] = c.was | vis[i].id;
+        scan_circle(&c);
+        vis = s->vis[v]; // vis_add may have reallocated
+        vn = s->vis_n[v]; // enters stamped kept above: retained
+        for (uint32_t i = 0; i < vn;) {
+            if (w->stamp[vis[i].slot] == (c.kept | vis[i].id)) { i++; continue; }
             PUSH(w->leaves, w->leaves_cap, nleave, vis[i].id);
             vis[i] = vis[--vn];
-            if (s->alive[q] && q != v) {
-                float dx = s->xs[q] - vx, dy = s->ys[q] - vy;
-                if (dx * dx + dy * dy <= AOI * AOI) {
-                    w->stamp[q] = w->tag;
-                    PUSH(w->recs, w->recs_cap, c.nrec, q);
-                    PUSH(w->infos, w->infos_cap, c.ninfo, q);
-                    if (vn == s->vis_cap[v]) { // grow before write
-                        uint32_t nc = s->vis_cap[v] ? (uint32_t)s->vis_cap[v] * 2 : 16;
-                        if (nc > 65535) nc = 65535;
-                        visent_t *p = realloc(s->vis[v], (size_t)nc * sizeof *p);
-                        w->grows++;
-                        if (!p) die("vis oom\n");
-                        s->vis[v] = vis = p;
-                        s->vis_cap[v] = (uint16_t)nc;
-                    }
-                    vis[vn].slot = q;
-                    vis[vn].id = s->ids[q];
-                    vn++;
-                }
+        }
+        s->vis_n[v] = (uint16_t)vn;
+    } else {
+        // 1. near records for all found; 2. due-quarter walk (far only).
+        scan_circle(&c);
+        visent_t *vis = s->vis[v];
+        uint32_t vn = s->vis_n[v];
+        for (uint32_t i = 0; i < vn;) {
+            uint32_t eid = vis[i].id;
+            if (((tick + eid) & 3) != 0) { i++; continue; } // gated on the
+            uint16_t q = vis[i].slot; // entered id: sequential, no hot load
+            const phot_t *h = &s->hot[q];
+            uint32_t id = h->id;
+            if (!id || id != eid) { // gone or slot reused: LEAVE (no enter:
+                PUSH(w->leaves, w->leaves_cap, nleave, eid); // the full enters)
+                vis[i] = vis[--vn];
+                continue;
             }
-            continue;
+            float dx = h->x - vx, dy = h->y - vy;
+            float d2 = dx * dx + dy * dy;
+            if (d2 > KEEP * KEEP) {
+                PUSH(w->leaves, w->leaves_cap, nleave, eid);
+                vis[i] = vis[--vn];
+                continue;
+            }
+            if (d2 > NEAR * NEAR) // near came from the scan
+                PUSH(w->recs, w->recs_cap, c.nrec, q);
+            i++;
         }
-        float dx = s->xs[q] - vx, dy = s->ys[q] - vy;
-        float d2 = dx * dx + dy * dy;
-        if (d2 > KEEP * KEEP) {
-            PUSH(w->leaves, w->leaves_cap, nleave, vis[i].id);
-            vis[i] = vis[--vn];
-            continue;
-        }
-        w->stamp[q] = w->tag;
-        // near: every tick; far: target-staggered 5 Hz (smooth snapshots)
-        if (d2 <= NEAR * NEAR || ((tick + s->ids[q]) & 3) == 0)
-            PUSH(w->recs, w->recs_cap, c.nrec, q);
-        i++;
-    }
-    s->vis_n[v] = (uint16_t)vn;
-
-    // 2. near scan for new enters; 3. full scan on stagger turns
-    scan_circle(&c, NEAR);
-    if (stagger) {
-        c.full = 1;
-        scan_circle(&c, KEEP);
+        s->vis_n[v] = (uint16_t)vn;
     }
     uint64_t tv1 = tv0 ? now_ns() : 0;
 
@@ -329,21 +372,23 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         s_leave_end(&sess->stage, at, m);
     }
 
-    // 5. pack stage frames into <=1300 B messages (whole frames each)
+    // 5. pack stage frames into <=1300 B messages (whole frames each).
+    // Stage frames are contiguous, so queue slices directly (one copy).
     {
         uint8_t *sp = sess->stage.p;
-        size_t sl = sess->stage.len, off = 0, cur = 0;
+        size_t sl = sess->stage.len, off = 0, start = 0;
         while (off < sl) {
             size_t fl = 2 + rd16le(sp + off);
-            if (cur && cur + fl > REL_MAX) {
-                if (sess_queue_rel(sess, w->msg, cur, (uint32_t)-1)) goto backlog;
-                cur = 0;
+            if (off > start && off - start + fl > REL_MAX) {
+                if (sess_queue_rel(sess, sp + start, off - start, (uint32_t)-1))
+                    goto backlog;
+                start = off;
             }
-            memcpy(w->msg + cur, sp + off, fl);
-            cur += fl;
             off += fl;
         }
-        if (cur && sess_queue_rel(sess, w->msg, cur, (uint32_t)-1)) goto backlog;
+        if (off > start &&
+            sess_queue_rel(sess, sp + start, off - start, (uint32_t)-1))
+            goto backlog;
         sess->stage.len = 0;
         goto packed;
     backlog:
