@@ -49,9 +49,15 @@ static int stage_ops(session_t *s, uint8_t op) {
     return n;
 }
 static void mkvis(uint16_t v, uint16_t q) { // white-box: q visible to v
-    g.vis[v][g.vis_n[v]].slot = q;
-    g.vis[v][g.vis_n[v]].id = g.ids[q];
-    g.vis_n[v]++;
+    size_t li = VISP(v, vis_phase(g.ids[q]));
+    if (g.vis_n[li] == g.vis_cap[li]) {
+        uint32_t nc = g.vis_cap[li] ? (uint32_t)g.vis_cap[li] * 2 : 16;
+        g.vis[li] = realloc(g.vis[li], (size_t)nc * sizeof *g.vis[li]);
+        g.vis_cap[li] = (uint16_t)nc;
+    }
+    g.vis[li][g.vis_n[li]].slot = q;
+    g.vis[li][g.vis_n[li]].id = g.ids[q];
+    g.vis_n[li]++;
 }
 
 int main(void) {

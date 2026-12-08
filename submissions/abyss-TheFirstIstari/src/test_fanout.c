@@ -139,9 +139,19 @@ static int has_rec(snap_t *s, uint32_t id) {
     return 0;
 }
 static void check_vis_uniq(sim_t *s, uint16_t v, uint32_t t) {
-    for (uint32_t i = 0; i < s->vis_n[v]; i++)
-        for (uint32_t j = i + 1; j < s->vis_n[v]; j++)
-            CHECK(s->vis[v][i].slot != s->vis[v][j].slot, "dup vis v=%u t=%u", v, t);
+    for (int p = 0; p < 4; p++) {
+        size_t li = VISP(v, p);
+        for (uint32_t i = 0; i < s->vis_n[li]; i++)
+            for (int q = 0; q < 4; q++) {
+                size_t lj = VISP(v, q);
+                for (uint32_t j = 0; j < s->vis_n[lj]; j++) {
+                    if (p == q && j <= i) continue;
+                    CHECK(s->vis[li][i].slot != s->vis[lj][j].slot ||
+                          s->vis[li][i].id != s->vis[lj][j].id,
+                          "dup vis v=%u t=%u", v, t);
+                }
+            }
+    }
 }
 static int mksock(struct sockaddr_in *addr) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);

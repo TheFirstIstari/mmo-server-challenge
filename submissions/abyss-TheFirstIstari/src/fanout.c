@@ -160,22 +160,20 @@ static int stats_on(void) {
 
 // Append one enter to the visible set (realloc-rare).
 static void vis_add(fan_w_t *w, sim_t *s, uint16_t v, uint16_t q) {
-    // Unreachable guard: vis holds distinct slots only (< N <= 65535), so
-    // the 64k clamp below never binds. If it ever did, dropping the enter
-    // (a bounded visibility miss) beats smashing the heap + wrapping vis_n.
-    if (s->vis_n[v] == 65535) return;
-    if (s->vis_n[v] == s->vis_cap[v]) {
-        uint32_t nc = s->vis_cap[v] ? (uint32_t)s->vis_cap[v] * 2 : 16;
-        if (nc > 65535) nc = 65535; // vis_n < N <= 65535 always fits
-        visent_t *p = realloc(s->vis[v], (size_t)nc * sizeof *p);
+    size_t li = VISP(v, vis_phase(s->ids[q]));
+    if (s->vis_n[li] == 65535) return; // unreachable: distinct slots < N
+    if (s->vis_n[li] == s->vis_cap[li]) {
+        uint32_t nc = s->vis_cap[li] ? (uint32_t)s->vis_cap[li] * 2 : 16;
+        if (nc > 65535) nc = 65535;
+        visent_t *p = realloc(s->vis[li], (size_t)nc * sizeof *p);
         w->grows++;
         if (!p) die("vis oom\n");
-        s->vis[v] = p;
-        s->vis_cap[v] = (uint16_t)nc;
+        s->vis[li] = p;
+        s->vis_cap[li] = (uint16_t)nc;
     }
-    s->vis[v][s->vis_n[v]].slot = q;
-    s->vis[v][s->vis_n[v]].id = s->ids[q];
-    s->vis_n[v]++;
+    s->vis[li][s->vis_n[li]].slot = q;
+    s->vis[li][s->vis_n[li]].id = s->ids[q];
+    s->vis_n[li]++;
 }
 
 typedef struct {
@@ -376,25 +374,30 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         }
         c.was = w->tag << 32;
         c.kept = (w->tag + 1) << 32;
-        visent_t *vis = s->vis[v];
-        uint32_t vn = s->vis_n[v];
-        for (uint32_t i = 0; i < vn; i++)
-            w->stamp[vis[i].slot] = c.was | vis[i].id;
+        for (int p = 0; p < 4; p++) {
+            visent_t *vis = s->vis[VISP(v, p)];
+            uint32_t vn = s->vis_n[VISP(v, p)];
+            for (uint32_t i = 0; i < vn; i++)
+                w->stamp[vis[i].slot] = c.was | vis[i].id;
+        }
         scan_circle(&c);
-        vis = s->vis[v]; // vis_add may have reallocated
-        vn = s->vis_n[v]; // enters stamped kept above: retained
 #ifdef FAN_INSTR
         uint64_t r0 = now_ns();
 #endif
-        for (uint32_t i = 0; i < vn;) {
-            if (w->stamp[vis[i].slot] == (c.kept | vis[i].id)) { i++; continue; }
-            PUSH(w->leaves, w->leaves_cap, nleave, vis[i].id);
-            vis[i] = vis[--vn];
+        for (int p = 0; p < 4; p++) {
+            size_t li = VISP(v, p);
+            visent_t *vis = s->vis[li]; // vis_add may have reallocated
+            uint32_t vn = s->vis_n[li]; // enters stamped kept above: retained
+            for (uint32_t i = 0; i < vn;) {
+                if (w->stamp[vis[i].slot] == (c.kept | vis[i].id)) { i++; continue; }
+                PUSH(w->leaves, w->leaves_cap, nleave, vis[i].id);
+                vis[i] = vis[--vn];
+            }
+            s->vis_n[li] = (uint16_t)vn;
         }
 #ifdef FAN_INSTR
         w->t_ret += now_ns() - r0;
 #endif
-        s->vis_n[v] = (uint16_t)vn;
     } else {
         // Steady state (no joins in 4+ ticks): no enters are possible (see
         // scan_emit_skip), so skip the tag + prestamp; otherwise prestamp
@@ -407,23 +410,25 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
                 w->tag = 2;
             }
             c.kept = w->tag << 32;
-            visent_t *vis0 = s->vis[v];
-            uint32_t vn0 = s->vis_n[v];
-            for (uint32_t i = 0; i < vn0; i++)
-                w->stamp[vis0[i].slot] = c.kept | vis0[i].id;
+            for (int p = 0; p < 4; p++) {
+                visent_t *vis0 = s->vis[VISP(v, p)];
+                uint32_t vn0 = s->vis_n[VISP(v, p)];
+                for (uint32_t i = 0; i < vn0; i++)
+                    w->stamp[vis0[i].slot] = c.kept | vis0[i].id;
+            }
         } else {
             c.skip = 1;
         }
         scan_circle(&c);
-        visent_t *vis = s->vis[v]; // vis_add may have reallocated
-        uint32_t vn = s->vis_n[v];
+        size_t li = VISP(v, tick & 3); // this tick's due list: no gate needed
+        visent_t *vis = s->vis[li]; // vis_add may have reallocated
+        uint32_t vn = s->vis_n[li];
 #ifdef FAN_INSTR
         uint64_t d0 = now_ns();
         w->n_due += vn;
 #endif
         for (uint32_t i = 0; i < vn;) {
             uint32_t eid = vis[i].id;
-            if (((tick + eid) & 3) != 0) { i++; continue; } // gated on the
 #ifdef FAN_INSTR
             w->n_duehit++;
 #endif
@@ -451,7 +456,7 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
 #ifdef FAN_INSTR
         w->t_due += now_ns() - d0;
 #endif
-        s->vis_n[v] = (uint16_t)vn;
+        s->vis_n[li] = (uint16_t)vn;
     }
     uint64_t tv1 = tv0 ? now_ns() : 0;
 

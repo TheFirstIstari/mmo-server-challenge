@@ -15,7 +15,7 @@ void sim_init(sim_t *s, uint64_t seed, uint64_t rng_seed) {
     s->next_id = 1;
 }
 void sim_free(sim_t *s) {
-    for (uint32_t i = 0; i < s->cap; i++) free(s->vis[i]);
+    for (uint32_t i = 0; i < (uint32_t)s->cap * 4; i++) free(s->vis[i]);
     free(s->alive); free(s->ids); free(s->xs); free(s->ys);
     free(s->dxs); free(s->dys); free(s->move_seq); free(s->flags);
     free(s->layers); free(s->use_last); free(s->use_total); free(s->names);
@@ -36,11 +36,13 @@ static int sim_grow(sim_t *s) {
     G(use_last, int32_t); G(use_total, uint64_t);
     { char *p = realloc(s->names, (size_t)cap * 17); if (!p) { return 0; } s->names = p; }
     G(nlen, uint8_t); G(hot, phot_t);
-    G(sess, session_t *); G(vis, visent_t *);
-    G(vis_n, uint16_t); G(vis_cap, uint16_t);
+    G(sess, session_t *);
+    { visent_t **p = realloc(s->vis, (size_t)cap * 4 * sizeof *p); if (!p) { return 0; } s->vis = p; }
+    { uint16_t *p = realloc(s->vis_n, (size_t)cap * 4 * sizeof *p); if (!p) { return 0; } s->vis_n = p; }
+    { uint16_t *p = realloc(s->vis_cap, (size_t)cap * 4 * sizeof *p); if (!p) { return 0; } s->vis_cap = p; }
 #undef G
     memset(s->alive + s->cap, 0, cap - s->cap);
-    memset(s->vis + s->cap, 0, (size_t)(cap - s->cap) * sizeof(visent_t *));
+    memset(s->vis + (size_t)s->cap * 4, 0, ((size_t)cap - s->cap) * 4 * sizeof(visent_t *));
     memset(s->hot + s->cap, 0, (size_t)(cap - s->cap) * sizeof(phot_t)); // id 0 = dead
     s->cap = cap;
     return 1;
@@ -73,11 +75,8 @@ uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y
         snprintf(s->names + (size_t)slot * 17, 17, "Player%u", nid);
     s->nlen[slot] = (uint8_t)strlen(s->names + (size_t)slot * 17);
     s->sess[slot] = sess;
-    s->vis_n[slot] = 0;
-    if (!s->vis[slot]) { // (reused slots keep a freed NULL; see remove)
-        s->vis[slot] = malloc(16 * sizeof(visent_t));
-        s->vis_cap[slot] = s->vis[slot] ? 16 : 0;
-    }
+    for (int p = 0; p < 4; p++) // lazy lists (vis_add grows on demand)
+        s->vis_n[VISP(slot, p)] = s->vis_cap[VISP(slot, p)] = 0;
     sess->slot = slot;
     s->join_ctr++;
     *x = s->xs[slot]; *y = s->ys[slot]; *id = nid;
@@ -87,8 +86,10 @@ void sim_remove(sim_t *s, uint16_t slot) {
     if (!s->alive[slot]) return;
     s->alive[slot] = 0;
     s->hot[slot].id = 0; // recheck reads hot only: id 0 = dead
-    free(s->vis[slot]);
-    s->vis[slot] = NULL; s->vis_n[slot] = s->vis_cap[slot] = 0;
+    for (int p = 0; p < 4; p++) {
+        free(s->vis[VISP(slot, p)]);
+        s->vis[VISP(slot, p)] = NULL; s->vis_n[VISP(slot, p)] = s->vis_cap[VISP(slot, p)] = 0;
+    }
     if (s->sess[slot]) s->sess[slot]->slot = SLOT_NONE;
     s->sess[slot] = NULL;
     if (s->nfree == s->freecap) {

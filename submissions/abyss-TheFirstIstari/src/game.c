@@ -159,16 +159,19 @@ static uint16_t grab_target(sim_t *s, uint16_t slot, uint32_t tick) {
     uint8_t crew = crew_of(s, slot);
     uint16_t best = SLOT_NONE;
     float best2 = 50.0f * 50.0f;
-    for (uint32_t i = 0; i < s->vis_n[slot]; i++) {
-        uint16_t q = s->vis[slot][i].slot;
-        if (!s->alive[q] || s->ids[q] != s->vis[slot][i].id) continue;
-        if (crew_of(s, q) == crew) continue;
-        if (tick - g_grabbed[q] < GRAB_CD) continue;
-        float dx = s->xs[q] - vx, dy = s->ys[q] - vy;
-        float d2 = dx * dx + dy * dy;
-        if (d2 <= 50.0f * 50.0f && (best == SLOT_NONE || d2 < best2)) {
-            best = q;
-            best2 = d2;
+    for (int p = 0; p < 4; p++) {
+        size_t li = VISP(slot, p);
+        for (uint32_t i = 0; i < s->vis_n[li]; i++) {
+            uint16_t q = s->vis[li][i].slot;
+            if (!s->alive[q] || s->ids[q] != s->vis[li][i].id) continue;
+            if (crew_of(s, q) == crew) continue;
+            if (tick - g_grabbed[q] < GRAB_CD) continue;
+            float dx = s->xs[q] - vx, dy = s->ys[q] - vy;
+            float d2 = dx * dx + dy * dy;
+            if (d2 <= 50.0f * 50.0f && (best == SLOT_NONE || d2 < best2)) {
+                best = q;
+                best2 = d2;
+            }
         }
     }
     return best;
@@ -214,13 +217,16 @@ void game_on_ext(sim_t *s, uint16_t slot, uint32_t tick, uint8_t op,
             g_ore[slot] -= STAKE_COST; tier_sync(slot);
             g_stake[cell] = crew;
             g_stake_gen++;
-            for (uint32_t i = 0; i < s->vis_n[slot]; i++) {
-                uint16_t q = s->vis[slot][i].slot;
-                if (!s->alive[q] || s->ids[q] != s->vis[slot][i].id) continue;
-                buf_t *b = &s->sess[q]->stage;
-                size_t at = frame_begin(b, G_STAKE);
-                put_u16(b, (uint16_t)cell); put_u8(b, crew);
-                frame_end(b, at);
+            for (int p = 0; p < 4; p++) {
+                size_t li = VISP(slot, p);
+                for (uint32_t i = 0; i < s->vis_n[li]; i++) {
+                    uint16_t q = s->vis[li][i].slot;
+                    if (!s->alive[q] || s->ids[q] != s->vis[li][i].id) continue;
+                    buf_t *b = &s->sess[q]->stage;
+                    size_t at = frame_begin(b, G_STAKE);
+                    put_u16(b, (uint16_t)cell); put_u8(b, crew);
+                    frame_end(b, at);
+                }
             }
         }
         buf_t *b = &s->sess[slot]->stage; // idempotent confirm (current state)
@@ -264,14 +270,17 @@ void game_on_ext(sim_t *s, uint16_t slot, uint32_t tick, uint8_t op,
             if (t[i] < 0x20) return; // no control chars
         if (tick - g_chat[slot] < CHAT_CD) break;
         g_chat[slot] = tick;
-        for (uint32_t i = 0; i < s->vis_n[slot]; i++) {
-            uint16_t q = s->vis[slot][i].slot;
-            if (!s->alive[q] || s->ids[q] != s->vis[slot][i].id) continue;
-            buf_t *b = &s->sess[q]->stage;
-            size_t at = frame_begin(b, G_SONAR);
-            put_u32(b, s->ids[slot]);
-            put_str(b, (const char *)t, m);
-            frame_end(b, at);
+        for (int p = 0; p < 4; p++) {
+            size_t li = VISP(slot, p);
+            for (uint32_t i = 0; i < s->vis_n[li]; i++) {
+                uint16_t q = s->vis[li][i].slot;
+                if (!s->alive[q] || s->ids[q] != s->vis[li][i].id) continue;
+                buf_t *b = &s->sess[q]->stage;
+                size_t at = frame_begin(b, G_SONAR);
+                put_u32(b, s->ids[slot]);
+                put_str(b, (const char *)t, m);
+                frame_end(b, at);
+            }
         }
         break;
     }

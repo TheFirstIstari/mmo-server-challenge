@@ -30,9 +30,12 @@ typedef struct {
     uint8_t *nlen;       // strlen per slot (set at join, avoids per-INFO strlen)
     phot_t *hot;         // refreshed per tick post-movement (fan-out reads)
     session_t **sess;
-    // visible sets (fan-out owned, allocated here)
-    visent_t **vis;
-    uint16_t *vis_n, *vis_cap;
+    // visible sets (fan-out owned, allocated here), split by due phase:
+    // entries live in the list matching their due tick (tick%4), so the
+    // partial due-walk touches one list instead of gating the whole set.
+    visent_t **vis;      // [cap*4], index VISP(v,p)
+    uint16_t *vis_n, *vis_cap; // [cap*4]
+#define VISP(v, p) ((size_t)(v) * 4 + (p))
     // slots
     uint16_t *free;
     uint16_t n, cap, nfree, freecap;
@@ -47,6 +50,8 @@ typedef struct {
     uint64_t hk; // current period, -1 = uninit
     uint64_t seed;
 } sim_t;
+// Due phase of an entry: due on ticks with tick%4 == vis_phase(eid).
+static inline uint32_t vis_phase(uint32_t eid) { return (4 - (eid & 3)) & 3; }
 
 void sim_init(sim_t *s, uint64_t seed, uint64_t rng_seed);
 void sim_free(sim_t *s);
