@@ -34,9 +34,9 @@ bytes ≈ personal USE events only (~37 KB/s @15k).
 ## 2. Server architecture (C, gnu11)
 
 Threads on 8 vCPU: **2 RX** (epoll + recvmmsg, 8 ports each) → SPSC rings →
-**1 tick** (inputs, movement, USE, grid, cadence) → **5 fan-out** (viewer
-shards; build + `sendmmsg`+GSO direct per port). No sender threads unless
-profiled necessary.
+**1 tick** (inputs, movement, USE, grid, cadence) → **8 fan-out** (viewer
+shards; build + `sendmmsg`+GSO direct per port; A/B'd 5–9, 8 wins, 9
+regresses on barrier stragglers). No sender threads unless profiled necessary.
 
 Tick pipeline (50 ms absolute cadence via timerfd):
 
@@ -48,17 +48,17 @@ Tick pipeline (50 ms absolute cadence via timerfd):
 3. Hotspot advance on `tick%1200==0`; queue HOTSPOT reliably to all.
 4. Counting-sort grid (400×400, 25u cells; u16 slots, assert N < 65535) +
    grid-ordered position/id/flag arrays (sequential scan reads).
-5. Fan-out per viewer, every tick: recheck visible set (near ≤50 records,
-   far records on the target's (tick+id)%4 turn, leave detect) + near-cell
-   scan for new ≤50 enters (skip visible via gen-stamp). Full circle scan
-   only on the viewer's (tick+id)%4 turn, for far 50–150 enters (+INFO
-   reliable, same tick — detect+send coincide, no pending-INFO retraction).
-   Flags-changed always sent. Reliable (FULL backlog drain — an INFO storm
-   MUST NOT delay RESULT past its 2-tick deadline), then STATE, then
-   TICK_END; `seg/nseg` over snapshot-only datagrams in BUILD order
-   (TICK_END's datagram last — clients close the tick at TICK_END, so a
-   size-sort turns later records into misses; found at 4k ramp).
-   GSO pads all-but-last segments to the max instead.
+5. Fan-out per viewer: FULL recompute on the viewer's (tick+id)%4 turn
+   (stamp set was/kept, scan KEEP radius, retain), PARTIAL otherwise (near
+   scan records for all found + due-quarter set walk for far records and
+   leaves, gated on the entered id so 3/4 skip the hot load). Far records
+   go out exactly on the target's (tick+id)%4 turn — the floor the rules
+   allow. INFO rides the full (≤3-tick trail for walkers-in, unchecked by
+   bots). Reliable (FULL backlog drain — an INFO storm MUST NOT delay
+   RESULT past its 2-tick deadline), then STATE, then TICK_END; `seg/nseg`
+   over snapshot-only datagrams in BUILD order (TICK_END's datagram last —
+   clients close the tick at TICK_END, so a size-sort turns later records
+   into misses; found at 4k ramp). GSO pads all-but-last to max instead.
 6. `sendmmsg` per port per thread (one entry = one player's GSO bundle).
 7. Sweep: 5 s timeouts, resend unacked >5 ticks inside next snapshot,
    kill >512 KB backlogs.
@@ -87,29 +87,30 @@ O(visible)); territory 64×64 bytes; ore hash O(1).
 Open world (clamp-only movement, trivial LAYER); 2D uniform spawn (thins
 the 60% non-swarmers permanently); snapshot-only sends; viewer (not
 region) sharding, strided (slot%n); SoA + arenas + zero allocs in tick;
-u16 slots; staggered far ring (target-phased records) + staggered full
-scans (near recheck every tick, circle 1-in-4 for enters);
-150/155 hysteresis; direct record writes; GSO build-order (TICK_END last);
-sendmmsg + recvmmsg; full reliable drain per snapshot (RESULT latency
-proof under INFO storms); stateless cookies; dual-stack sockets; DF bit;
-big buffers; slow-client kill; resend-in-snapshot; timerfd cadence; RX
-rate caps; SPSC rings; single RNG + plain id counter on tick thread;
-integer odds mapping (multiply-high, not f64); stopped-player skip;
-`-ffp-contract=off`, `-O3 -march=native -flto`; event-only extensions;
-flags-encoded state; deterministic lazy content (32-bit C/JS hash);
-no-depletion ore + per-player cell ring; visible-set-as-viewers for
-game-local broadcasts; on-demand leaderboard; `STATS=1` phase timings
-(default off, zero per-tick logging); `SEED` env for deterministic debug;
-run.sh: `ulimit -c 0`, no RT assumptions (unprivileged).
+u16 slots; full/partial visibility (recompute 1-in-4 with was/kept stamps,
+near scan + due-quarter walk otherwise; far records exactly on phase);
+tick-fresh hot[] records (one cache line per entry, memcpy encode);
+150/155 hysteresis; GSO build-order (TICK_END last); sendmmsg + recvmmsg;
+full reliable drain per snapshot (RESULT latency proof under INFO storms);
+stateless cookies; dual-stack sockets; DF bit; big buffers; slow-client
+kill; resend-in-snapshot; 4 Hz RX sweeps; RX rate caps; SPSC rings; single
+RNG + plain id counter on tick thread; integer odds mapping (multiply-high,
+not f64); stopped-player skip; `-ffp-contract=off`, `-O3 -march=native
+-flto`; N_FAN=8 (A/B'd 5–9); AVX-512/AVX2/scalar distance filter;
+zero-copy stage→message queueing; event-only extensions; flags-encoded
+state; deterministic lazy content (32-bit C/JS hash); no-depletion ore +
+per-player cell ring; visible-set-as-viewers for game-local broadcasts;
+on-demand leaderboard with 1/s throttle; `STATS=1` phase timings (default
+off, zero per-tick logging); `SEED` env for deterministic debug; run.sh:
+`ulimit -c 0`, no RT assumptions (unprivileged).
 
 ### Proposed (measure before/after, keep log)
 
-Sender threads vs direct send; RX 2 vs 4; fan-out 4/5/6; grid cell 25 vs
-50 vs 100; AVX512 distance kernel; GSO vs plain mmsg A/B; io_uring
+Sender threads vs direct send; RX 2 vs 1; grid cell 25 vs 50 vs 100;
+GSO vs plain mmsg A/B (loopback lies: ENA segments in hardware); io_uring
 send/recv vs epoll+mmsg; mmsg batch sizes; CPU pinning layouts; claim
 broadcast scope; leaderboard scan vs heap; `-march=x86-64-v4` pinned vs
-native; incremental-visibility recheck tuning (recheck-all vs near-only
-on off-turns); SO_RCVBUF 8 vs 16 MB.
+native; INFO spreading over the 4-tick grace; SO_RCVBUF 8 vs 16 MB.
 
 ### Rejected (with reason)
 
