@@ -38,6 +38,8 @@ typedef struct {
     uint16_t n, cap, nfree, freecap;
     uint32_t next_id;
     uint32_t join_ctr;
+    uint32_t last_join_tick; // tick of the last join (net.c sets it; the
+    // partial fan-out skips prestamping when no one joined in 4+ ticks)
     // rng + hotspot
     rng_t rng;
     rng_t hrng;

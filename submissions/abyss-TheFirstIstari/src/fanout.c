@@ -173,6 +173,7 @@ typedef struct {
     uint32_t nrec, ninfo;
     uint64_t was, kept; // full turns: set mark / keep mark (id in low 32)
     int full; // 1 = recompute (KEEP radius, was/kept + enters), 0 = near records
+    int skip; // 1 = no joins in 4+ ticks: every found q is already in vis
 } scan_ctx_t;
 // Vector distance filter: candidate indices with d2 <= lim2. AVX-512
 // (16-wide compare + compressstore), AVX2 (8-wide + bit drain), or scalar.
@@ -281,6 +282,16 @@ static inline void scan_emit_near(scan_ctx_t *c, uint32_t k) {
     }
     PUSH(c->w->recs, c->w->recs_cap, c->nrec, q);
 }
+// Skip mode: no prestamp, no membership test, no enters. Sound because with
+// no joins in 4+ ticks every viewer full'd after every occupant's join, and
+// physics (10 u/tick) keeps near players inside the set (leaves need d > 155
+// at a check; returns from there take 10+ ticks). Due-walk below still
+// handles leaves and far records; the next join re-arms prestamping.
+static inline void scan_emit_skip(scan_ctx_t *c, uint32_t k) {
+    uint16_t q = g_items[k];
+    if (q == c->v) return;
+    PUSH(c->w->recs, c->w->recs_cap, c->nrec, q);
+}
 
 // Two passes per row-span (cells in a row are contiguous in the grid):
 // 1. streaming d2 filter (autovectorized) 2. scalar stamp/enter on survivors.
@@ -307,6 +318,8 @@ static void scan_circle(scan_ctx_t *c) {
             uint32_t n = scan_filter(px, py, s, m, vx, vy, lim2, cand);
             if (c->full)
                 for (uint32_t k = 0; k < n; k++) scan_emit_full(c, cand[k]);
+            else if (c->skip)
+                for (uint32_t k = 0; k < n; k++) scan_emit_skip(c, cand[k]);
             else
                 for (uint32_t k = 0; k < n; k++) scan_emit_near(c, cand[k]);
         }
@@ -328,7 +341,7 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
     }
     float vx = s->xs[v], vy = s->ys[v];
     int is_full = ((tick + s->ids[v]) & 3) == 0;
-    scan_ctx_t c = {w, s, v, vx, vy, tick, 0, 0, 0, 0, is_full};
+    scan_ctx_t c = {w, s, v, vx, vy, tick, 0, 0, 0, 0, is_full, 0};
     uint32_t nleave = 0;
     if (is_full) {
         // 1. recompute: stamp the set, scan KEEP (kept + enters), retain.
@@ -353,23 +366,27 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         }
         s->vis_n[v] = (uint16_t)vn;
     } else {
-        // 1. near records for all found; 2. due-quarter walk (far only).
-        // Prestamp the set first: the stamp array is shared across viewers,
-        // so membership must be marked fresh (same reason as the full).
-        w->tag += 2; // += 2 like the full: the full's kept (= tag+1) also
-        // consumes a value, so += 1 could reuse a live tag (false match).
-        if (w->tag < 2) {
-            memset(w->stamp, 0, (size_t)w->stamp_cap * sizeof *w->stamp);
-            w->tag = 2;
+        // Steady state (no joins in 4+ ticks): no enters are possible (see
+        // scan_emit_skip), so skip the tag + prestamp; otherwise prestamp
+        // first (the stamp array is shared across viewers).
+        if (tick - s->last_join_tick < 4) {
+            w->tag += 2; // += 2 like the full: the full's kept (= tag+1)
+            // also consumes a value, so += 1 could reuse a live tag.
+            if (w->tag < 2) {
+                memset(w->stamp, 0, (size_t)w->stamp_cap * sizeof *w->stamp);
+                w->tag = 2;
+            }
+            c.kept = w->tag << 32;
+            visent_t *vis0 = s->vis[v];
+            uint32_t vn0 = s->vis_n[v];
+            for (uint32_t i = 0; i < vn0; i++)
+                w->stamp[vis0[i].slot] = c.kept | vis0[i].id;
+        } else {
+            c.skip = 1;
         }
-        c.kept = w->tag << 32;
-        visent_t *vis = s->vis[v];
-        uint32_t vn = s->vis_n[v];
-        for (uint32_t i = 0; i < vn; i++)
-            w->stamp[vis[i].slot] = c.kept | vis[i].id;
         scan_circle(&c);
-        vis = s->vis[v]; // vis_add may have reallocated
-        vn = s->vis_n[v];
+        visent_t *vis = s->vis[v]; // vis_add may have reallocated
+        uint32_t vn = s->vis_n[v];
         for (uint32_t i = 0; i < vn;) {
             uint32_t eid = vis[i].id;
             if (((tick + eid) & 3) != 0) { i++; continue; } // gated on the

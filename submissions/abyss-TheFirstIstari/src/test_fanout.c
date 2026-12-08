@@ -186,6 +186,7 @@ int main(void) {
     fan_init();
     fan_w_t *w = fan_w_new();
     snap_t snap;
+    int infoed[8] = {0}; // ids A has INFO for (INFO-before-first-position)
     // ticks 0..9: near every tick, far on stagger ((t+3)%4==0)
     for (uint32_t t = 0; t < 10; t++) {
         if (t == 5) { // 3 KB reliable storm -> multi-datagram snapshot
@@ -211,6 +212,8 @@ int main(void) {
         if (t == 0) CHECK(has_id(snap.infos, snap.ninfo, 2), "INFO B t0 (near immediate)");
         if (t == 3) CHECK(has_id(snap.infos, snap.ninfo, 3), "INFO C t3 (far on full)");
         if (t == 5) CHECK(snap.ndgram >= 3, "multi-dgram %d", snap.ndgram);
+        for (int i = 0; i < snap.ninfo; i++) if (snap.infos[i] < 8) infoed[snap.infos[i]] = 1;
+        for (int i = 0; i < snap.nrec; i++) CHECK(infoed[snap.recs[i].id], "INFO before pos id=%u t=%u", snap.recs[i].id, t);
         drain_cli(cb_sock, &snap, t, 5020, 5020);
         CHECK(snap.has_te, "B tick_end t=%u", t);
         drain_cli(cc_sock, &snap, t, 5100, 5100);
@@ -224,10 +227,13 @@ int main(void) {
     drain_cli(ca_sock, &snap, 10, 5000, 5000);
     CHECK(!has_id(snap.leaves, snap.nleave, 3), "LEAVE C waits for due");
     CHECK(snap.ndgram >= 3, "storm resend t10 (%d)", snap.ndgram);
+    for (int i = 0; i < snap.ninfo; i++) if (snap.infos[i] < 8) infoed[snap.infos[i]] = 1;
+    for (int i = 0; i < snap.nrec; i++) CHECK(infoed[snap.recs[i].id], "INFO before pos id=%u t=10", snap.recs[i].id);
     // slot reuse: remove B, add D (reuses slot); t=11 is A's full turn
     sim_remove(&s, B);
     float dx, dy; uint32_t did;
     uint16_t D = sim_add(&s, &sd, "D", &dx, &dy, &did);
+    s.last_join_tick = 11; // D joins now (re-arms prestamping)
     CHECK(D == B && did == 4, "slot reuse D=%u id=%u", D, did);
     s.xs[D] = 5010; s.ys[D] = 5010;
     fan_build(&s);
@@ -236,6 +242,8 @@ int main(void) {
     CHECK(has_id(snap.leaves, snap.nleave, 3) && !has_rec(&snap, 3), "LEAVE C");
     CHECK(has_id(snap.leaves, snap.nleave, 2), "LEAVE old B");
     CHECK(has_id(snap.infos, snap.ninfo, 4) && has_rec(&snap, 4), "INFO new D");
+    for (int i = 0; i < snap.ninfo; i++) if (snap.infos[i] < 8) infoed[snap.infos[i]] = 1;
+    for (int i = 0; i < snap.nrec; i++) CHECK(infoed[snap.recs[i].id], "INFO before pos id=%u t=11", snap.recs[i].id);
     drain_cli(cd_sock, &snap, 11, 5010, 5010);
     CHECK(snap.has_te && snap.te_ok, "D tick_end");
     check_vis_uniq(&s, A, 11); check_vis_uniq(&s, D, 11);

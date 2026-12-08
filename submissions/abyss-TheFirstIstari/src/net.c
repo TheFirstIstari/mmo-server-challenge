@@ -138,6 +138,7 @@ static void apply_ev(net_t *n, ev_t *e, uint32_t tick) {
                 atomic_store(&sess->kill_req, true);
                 break;
             }
+            s->last_join_tick = tick;
             const char *nm = s->names + (size_t)slot * 17;
             s_welcome(&sess->stage, id, tick, x, y, nm, strlen(nm));
             float hx, hy;
