@@ -641,13 +641,9 @@ static void batch_flush(fan_w_t *w, int port, const int *fds) {
 }
 
 void fan_shard(fan_w_t *w, sim_t *s, uint32_t tick, int shard, int nshards, const int *fds) {
-    // Shard by port: each socket gets a single sender, so concurrent
-    // sendmmsg calls never contend on the socket lock (clients spread over
-    // all 16 ports evenly, and N_FAN must divide 16).
     for (uint32_t v = 0; v < s->n; v++) {
+        if ((v % (uint32_t)nshards) != (uint32_t)shard) continue;
         if (!s->alive[v]) continue;
-        session_t *sess = s->sess[v];
-        if (!sess || sess->port % (uint32_t)nshards != (uint32_t)shard) continue;
         build_viewer(w, s, (uint16_t)v, tick, fds);
     }
     for (int p = 0; p < 16; p++)

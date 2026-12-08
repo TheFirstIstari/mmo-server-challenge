@@ -257,7 +257,7 @@ int main(void) {
     CHECK(snap.has_te && snap.te_ok, "D tick_end");
     check_vis_uniq(&s, A, 11); check_vis_uniq(&s, D, 11);
     CHECK(fan_w_viewers(w) == 3 * 10 + 3 + 3, "viewers %llu", (unsigned long long)fan_w_viewers(w));
-    // multi-shard: 4 workers serve A/C/D (ports 0/2/1) exactly once
+    // multi-shard: 4 workers serve A/C/D (slots 0/2/1) exactly once
     fan_w_t *w2[4];
     for (int i = 0; i < 4; i++) w2[i] = fan_w_new();
     flush_sock(ca_sock); flush_sock(cc_sock); flush_sock(cd_sock);
