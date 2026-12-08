@@ -5,6 +5,7 @@
 #include <math.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #ifdef __linux__
 #include <netinet/udp.h> // UDP_SEGMENT
@@ -19,7 +20,7 @@
 #define REL_SNAP_CAP (64 << 10)
 #define ENTER_CAP 64 // max INFO/enters per viewer per full (storms defer)
 #define ARENA_SIZE (64 << 20) // storm snapshots must not force mid-shard resets
-#define BATCH 256
+#define BATCH 1024 // one sendmmsg per port per tick up to ~340 viewers/port
 #define DGRAM_SLOTS 64
 
 // Layout-identical to struct mmsghdr everywhere (macOS SDKs vary).
@@ -104,6 +105,9 @@ fan_w_t *fan_w_new(void) {
     w->infos = malloc(1024 * sizeof *w->infos);
     w->leaves = malloc(1024 * sizeof *w->leaves);
     if (!w->arena || !w->recs || !w->infos || !w->leaves) die("fan_w oom\n");
+#ifdef __linux__
+    madvise(w->arena, ARENA_SIZE, MADV_HUGEPAGE); // hint only, fails silently
+#endif
     w->recs_cap = w->infos_cap = w->leaves_cap = 1024;
     w->tag = 1;
     return w;
