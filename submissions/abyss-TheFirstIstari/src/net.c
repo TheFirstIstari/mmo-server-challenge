@@ -319,6 +319,7 @@ int net_run(cfg_t *cfg) {
         if (t3 - t2 > mf) mf = t3 - t2;
         ad += t1 - t0; as += t2 - t1; af += t3 - t2;
         if (n.stats && t3 - last_stat >= 1000000000ULL) {
+            uint64_t txb = 0, txd = 0, txdrop = 0, psc = 0, ppk = 0, ppk2 = 0, psd = 0, ctx = 0, grw = 0;
             uint64_t rbig = 0, rmax = 0;
 #ifdef FAN_INSTR
             fan_instr_t fi = {0};
