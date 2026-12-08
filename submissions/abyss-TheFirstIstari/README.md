@@ -41,5 +41,3 @@ C (gnu11), single `gcc` build, no dependencies beyond libc + pthreads + libm.
 - Event-only game extensions: crews/ore/vent visuals derive client-side
   from positions + flags + deterministic hashes, so bots cost ~nothing
   beyond one small personal reply per harvest.
-
-Full design notes live in `openspec/` on the fork (not in this folder).
