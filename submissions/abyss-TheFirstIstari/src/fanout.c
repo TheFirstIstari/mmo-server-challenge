@@ -22,6 +22,7 @@
 #define ARENA_SIZE (64 << 20) // storm snapshots must not force mid-shard resets
 #define BATCH 1024 // one sendmmsg per port per tick up to ~340 viewers/port
 #define DGRAM_SLOTS 64
+#define CHUNK_SEGS 42 // 42 * 1400 = 58800 < 65507 (max UDP message)
 
 // Layout-identical to struct mmsghdr everywhere (macOS SDKs vary).
 typedef struct { struct msghdr h; unsigned int l; } fan_mmsg;
@@ -523,18 +524,14 @@ packed:;
 #undef SEG_OPEN_EMPTY
     // 8. emit in BUILD order (reliable, STATE, TICK_END last — the client
     // closes the tick at TICK_END, so sorting by size would turn records
-    // into misses). GSO pads all-but-last to the max instead.
-    uint16_t first = 0;
+    // into misses). GSO pads all-but-last to the max instead. Snapshots
+    // over CHUNK_SEGS datagrams split into several GSO messages (one UDP
+    // message can never exceed 64 KB); chunking is send-side only, seg
+    // indices on the wire stay global.
     size_t content = 0;
-    for (int i = 0; i < nd; i++) {
-        if (segs[i].len > first) first = segs[i].len;
-        content += segs[i].len;
-    }
+    for (int i = 0; i < nd; i++) content += segs[i].len;
     w->content += content;
-    size_t total = 0;
-    for (int i = 0; i < nd; i++)
-        total += (i < nd - 1) ? first : segs[i].len;
-    if (w->arena_n + total + 64 > ARENA_SIZE) {
+    if (w->arena_n + (size_t)nd * DGRAM_MAX + 64 * 2 > ARENA_SIZE) {
         for (int p = 0; p < 16; p++)
             if (w->b[p].n) batch_flush(w, p, fds);
         w->arena_n = 0;
@@ -542,75 +539,90 @@ packed:;
     uint8_t *base = w->arena + w->arena_n;
     size_t off = 0;
     uint32_t ack = atomic_load_explicit(&sess->recv_next, memory_order_relaxed);
-    for (int i = 0; i < nd; i++) {
-        size_t L = (i < nd - 1) ? first : segs[i].len;
-        uint8_t *dst = base + off;
-        size_t p = DATA_HDR;
-        for (uint16_t k = 0; k < segs[i].rn; k++) {
-            wr32le(dst + p, pieces[segs[i].rs + k].seq);
-            wr16le(dst + p + 4, pieces[segs[i].rs + k].len);
-            memcpy(dst + p + 6, pieces[segs[i].rs + k].p, pieces[segs[i].rs + k].len);
-            p += 6 + pieces[segs[i].rs + k].len;
-        }
-        for (uint32_t f = 0; f < segs[i].fn; f++) {
-            uint32_t r0 = (segs[i].fs + f) * STATE_MAX_PER_FRAME;
-            uint32_t left = c.nrec - r0;
-            uint16_t m = (uint16_t)(left > STATE_MAX_PER_FRAME ? STATE_MAX_PER_FRAME : left);
-            wr16le(dst + p, (uint16_t)(1 + 4 + 2 + m * STATE_RECORD));
-            dst[p + 2] = S_STATE;
-            wr32le(dst + p + 3, tick);
-            wr16le(dst + p + 7, m);
-            size_t rp = p + 9;
-            for (uint16_t k = 0; k < m; k++) {
-                memcpy(dst + rp, &s->hot[w->recs[r0 + k]], STATE_RECORD);
-                rp += STATE_RECORD;
+    int port = sess->port;
+    size_t coff[2]; // chunk byte offsets (nd <= 64 -> <= 2 chunks)
+    uint16_t cfirst[2]; // per-chunk GSO segsize
+    uint8_t cns[2]; // per-chunk datagram count
+    int nch = 0;
+    for (int cs = 0; cs < nd; cs += CHUNK_SEGS) {
+        int ce = cs + CHUNK_SEGS < nd ? cs + CHUNK_SEGS : nd;
+        uint16_t first = 0;
+        for (int i = cs; i < ce; i++)
+            if (segs[i].len > first) first = segs[i].len;
+        coff[nch] = off; cfirst[nch] = first; cns[nch] = (uint8_t)(ce - cs);
+        nch++;
+        for (int i = cs; i < ce; i++) {
+            size_t L = (i < ce - 1) ? first : segs[i].len;
+            uint8_t *dst = base + off;
+            size_t p = DATA_HDR;
+            for (uint16_t k = 0; k < segs[i].rn; k++) {
+                wr32le(dst + p, pieces[segs[i].rs + k].seq);
+                wr16le(dst + p + 4, pieces[segs[i].rs + k].len);
+                memcpy(dst + p + 6, pieces[segs[i].rs + k].p, pieces[segs[i].rs + k].len);
+                p += 6 + pieces[segs[i].rs + k].len;
             }
-            p = rp;
+            for (uint32_t f = 0; f < segs[i].fn; f++) {
+                uint32_t r0 = (segs[i].fs + f) * STATE_MAX_PER_FRAME;
+                uint32_t left = c.nrec - r0;
+                uint16_t m = (uint16_t)(left > STATE_MAX_PER_FRAME ? STATE_MAX_PER_FRAME : left);
+                wr16le(dst + p, (uint16_t)(1 + 4 + 2 + m * STATE_RECORD));
+                dst[p + 2] = S_STATE;
+                wr32le(dst + p + 3, tick);
+                wr16le(dst + p + 7, m);
+                size_t rp = p + 9;
+                for (uint16_t k = 0; k < m; k++) {
+                    memcpy(dst + rp, &s->hot[w->recs[r0 + k]], STATE_RECORD);
+                    rp += STATE_RECORD;
+                }
+                p = rp;
+            }
+            if (segs[i].te) {
+                wr16le(dst + p, 19);
+                dst[p + 2] = S_TICK_END;
+                wr32le(dst + p + 3, tick);
+                wr32le(dst + p + 7, s->move_seq[v]);
+                wrf32le(dst + p + 11, vx);
+                wrf32le(dst + p + 15, vy);
+                dst[p + 19] = s->flags[v];
+                dst[p + 20] = s->layers[v];
+                p += 21;
+            }
+            if (L > segs[i].len) memset(dst + segs[i].len, 0, L - segs[i].len);
+            data_hdr(dst, sess->id, ack, tick, rel_next_out, (uint8_t)i, (uint8_t)nd);
+            wr16le(dst + 19, segs[i].nrel);
+            off += L;
         }
-        if (segs[i].te) {
-            wr16le(dst + p, 19);
-            dst[p + 2] = S_TICK_END;
-            wr32le(dst + p + 3, tick);
-            wr32le(dst + p + 7, s->move_seq[v]);
-            wrf32le(dst + p + 11, vx);
-            wrf32le(dst + p + 15, vy);
-            dst[p + 19] = s->flags[v];
-            dst[p + 20] = s->layers[v];
-            p += 21;
-        }
-        if (L > segs[i].len) memset(dst + segs[i].len, 0, L - segs[i].len);
-        data_hdr(dst, sess->id, ack, tick, rel_next_out, (uint8_t)i, (uint8_t)nd);
-        wr16le(dst + 19, segs[i].nrel);
-        off += L;
     }
     w->arena_n += off;
-    int port = sess->port;
-    if (w->b[port].n == BATCH) batch_flush(w, port, fds);
-    int bi = w->b[port].n++;
-    w->b[port].v[bi].iov_base = base;
-    w->b[port].v[bi].iov_len = off;
-    w->b[port].seg0[bi] = (uint16_t)(nd > 1 ? first : 0);
-    w->b[port].nseg[bi] = (uint8_t)nd;
-    fan_mmsg *m = &w->b[port].m[bi];
-    memset(m, 0, sizeof *m);
-    m->h.msg_name = &sess->addr;
-    m->h.msg_namelen = sess->alen;
-    m->h.msg_iov = &w->b[port].v[bi];
-    m->h.msg_iovlen = 1;
+    for (int c = 0; c < nch; c++) {
+        size_t clen = (c + 1 < nch ? coff[c + 1] : off) - coff[c];
+        if (w->b[port].n == BATCH) batch_flush(w, port, fds);
+        int bi = w->b[port].n++;
+        w->b[port].v[bi].iov_base = base + coff[c];
+        w->b[port].v[bi].iov_len = clen;
+        w->b[port].seg0[bi] = (uint16_t)(cns[c] > 1 ? cfirst[c] : 0);
+        w->b[port].nseg[bi] = cns[c];
+        fan_mmsg *m = &w->b[port].m[bi];
+        memset(m, 0, sizeof *m);
+        m->h.msg_name = &sess->addr;
+        m->h.msg_namelen = sess->alen;
+        m->h.msg_iov = &w->b[port].v[bi];
+        m->h.msg_iovlen = 1;
 #ifdef __linux__
-    if (nd > 1) { // GSO: equal segments of `first`, last may be short
-        w->arena_n = (w->arena_n + 7) & ~(size_t)7; // cmsghdr needs 8-alignment
-        uint8_t *cb = w->arena + w->arena_n;
-        w->arena_n += CMSG_SPACE(sizeof(uint16_t));
-        m->h.msg_control = cb;
-        m->h.msg_controllen = CMSG_SPACE(sizeof(uint16_t));
-        struct cmsghdr *c = CMSG_FIRSTHDR(&m->h);
-        c->cmsg_level = SOL_UDP;
-        c->cmsg_type = UDP_SEGMENT;
-        c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
-        memcpy(CMSG_DATA(c), &first, sizeof first);
-    }
+        if (cns[c] > 1) { // GSO: equal segments of chunk first, last short
+            w->arena_n = (w->arena_n + 7) & ~(size_t)7;
+            uint8_t *cb = w->arena + w->arena_n;
+            w->arena_n += CMSG_SPACE(sizeof(uint16_t));
+            m->h.msg_control = cb;
+            m->h.msg_controllen = CMSG_SPACE(sizeof(uint16_t));
+            struct cmsghdr *ch = CMSG_FIRSTHDR(&m->h);
+            ch->cmsg_level = SOL_UDP;
+            ch->cmsg_type = UDP_SEGMENT;
+            ch->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+            memcpy(CMSG_DATA(ch), &cfirst[c], sizeof cfirst[c]);
+        }
 #endif
+    }
     w->bytes += off;
     w->dgrams += (uint64_t)nd;
     w->viewers++;
