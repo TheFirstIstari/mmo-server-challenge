@@ -15,6 +15,7 @@
 
 static uint64_t g_ore[MAX_PLAYERS];
 static uint8_t g_hp[MAX_PLAYERS];
+static uint8_t g_tier[MAX_PLAYERS]; // cached ore/500 clamp 7 (sync on mutate)
 static uint32_t g_stun[MAX_PLAYERS];    // stunned while tick < this
 static uint32_t g_grabbed[MAX_PLAYERS]; // last victim tick
 static uint32_t g_hp_tick[MAX_PLAYERS]; // last HP change tick
@@ -46,6 +47,7 @@ static void stake_rebuild(void) {
 
 void game_init(void) {
     memset(g_ore, 0, sizeof g_ore);
+    memset(g_tier, 0, sizeof g_tier);
     memset(g_stun, 0, sizeof g_stun);
     memset(g_grabbed, 0, sizeof g_grabbed);
     memset(g_hp_tick, 0, sizeof g_hp_tick);
@@ -59,7 +61,10 @@ void game_init(void) {
     g_feed_tick = 0;
 }
 uint64_t game_ore(uint16_t slot) { return g_ore[slot]; }
-
+static inline void tier_sync(uint16_t q) {
+    uint32_t t = (uint32_t)(g_ore[q] / 500);
+    g_tier[q] = (uint8_t)(t > 7 ? 7 : t);
+}
 int ore_at(float x, float y, uint32_t tick, uint32_t *value) {
     uint32_t cx = (uint32_t)(x / ORE_CELL), cy = (uint32_t)(y / ORE_CELL);
     uint32_t ep = tick / ORE_EPOCH_TICKS;
@@ -90,7 +95,7 @@ static int stake_cell(float x, float y) {
 static uint8_t crew_of(sim_t *s, uint16_t slot) { return s->flags[slot] & 3; }
 
 void game_on_join(sim_t *s, uint16_t slot, uint32_t tick) {
-    g_ore[slot] = 0; g_hp[slot] = 3; g_stun[slot] = 0;
+    g_ore[slot] = 0; g_hp[slot] = 3; g_stun[slot] = 0; g_tier[slot] = 0;
     g_grabbed[slot] = 0; g_hp_tick[slot] = 0; g_chat[slot] = 0;
     g_atlas[slot] = tick - ATLAS_CD; // first ATLAS always allowed
     g_mined_i[slot] = 0;
@@ -126,7 +131,7 @@ void game_on_harvest(sim_t *s, uint16_t slot, uint32_t tick, uint32_t use_seq,
             if (in_motherlode(s, slot, tick)) gained *= 3;
             if (g_stake[stake_cell(s->xs[slot], s->ys[slot])] == crew_of(s, slot))
                 gained *= 2;
-            g_ore[slot] += gained;
+            g_ore[slot] += gained; tier_sync(slot);
         }
     }
     buf_t *b = &s->sess[slot]->stage;
@@ -184,15 +189,15 @@ void game_on_ext(sim_t *s, uint16_t slot, uint32_t tick, uint8_t op,
         uint16_t q = grab_target(s, slot, tick);
         if (q == SLOT_NONE) break;
         uint32_t stolen = (uint32_t)(g_ore[q] / 10);
-        g_ore[q] -= stolen;
-        g_ore[slot] += stolen;
+        g_ore[q] -= stolen; tier_sync(q);
+        g_ore[slot] += stolen; tier_sync(slot);
         g_grabbed[q] = tick;
         if (g_hp[q] > 0) g_hp[q]--;
         g_hp_tick[q] = tick;
         if (g_hp[q] == 0) { // knocked out: drop half, 5 s stun, HP restored
             uint32_t drop = (uint32_t)(g_ore[q] / 2);
-            g_ore[q] -= drop;
-            g_ore[slot] += drop;
+            g_ore[q] -= drop; tier_sync(q);
+            g_ore[slot] += drop; tier_sync(slot);
             stolen += drop;
             g_stun[q] = tick + STUN_TICKS;
             g_hp[q] = 3;
@@ -206,7 +211,7 @@ void game_on_ext(sim_t *s, uint16_t slot, uint32_t tick, uint8_t op,
         int cell = stake_cell(s->xs[slot], s->ys[slot]);
         uint8_t crew = crew_of(s, slot);
         if (g_stake[cell] != crew && g_ore[slot] >= STAKE_COST) {
-            g_ore[slot] -= STAKE_COST;
+            g_ore[slot] -= STAKE_COST; tier_sync(slot);
             g_stake[cell] = crew;
             g_stake_gen++;
             for (uint32_t i = 0; i < s->vis_n[slot]; i++) {
@@ -282,8 +287,7 @@ void game_tick(sim_t *s, uint32_t tick) {
             g_hp[i]++;
             g_hp_tick[i] = tick;
         }
-        uint32_t tier = (uint32_t)(g_ore[i] / 500);
-        if (tier > 7) tier = 7;
+        uint32_t tier = g_tier[i];
         s->flags[i] = (uint8_t)((s->flags[i] & 3) | (g_hp[i] << 2) |
                                 ((tick < g_stun[i] ? 1 : 0) << 4) | (tier << 5));
     }
