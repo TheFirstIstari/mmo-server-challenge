@@ -134,6 +134,33 @@ int main(void) {
     CHECK(xxh32("", 0, 0) == 0x02CC5D05U, "xxh32 empty %08x", xxh32("", 0, 0));
     CHECK(xxh32("abc", 3, 0) == 0x32D153FFU, "xxh32 abc");
 
+    // batched framers match the singles byte-for-byte
+    {
+        uint32_t ids[3] = {7, 8, 9};
+        char names[3][17] = {"A", "Bo1", "SixteenCharName!"};
+        uint8_t nlen[3] = {1, 3, 16};
+        uint16_t slots[3] = {0, 1, 2};
+        buf_t s1, sm;
+        buf_init(&s1); buf_init(&sm);
+        for (int i = 0; i < 3; i++)
+            s_info(&s1, ids[i], names[i], nlen[i]);
+        s_info_many(&sm, ids, (const char *)names, nlen, slots, 3);
+        CHECK(s1.len == sm.len && !memcmp(s1.p, sm.p, s1.len), "info_many");
+        buf_free(&s1); buf_free(&sm);
+        uint32_t lids[350];
+        for (int i = 0; i < 350; i++) lids[i] = 1000 + i;
+        buf_t l1, lm;
+        buf_init(&l1); buf_init(&lm);
+        for (uint32_t i = 0; i < 350;) {
+            uint16_t m = (350 - i > 300) ? 300 : (uint16_t)(350 - i);
+            size_t at = s_leave_begin(&l1, 100);
+            for (uint16_t k = 0; k < m; k++) put_u32(&l1, lids[i++]);
+            s_leave_end(&l1, at, m);
+        }
+        s_leave_many(&lm, 100, lids, 350);
+        CHECK(l1.len == lm.len && !memcmp(l1.p, lm.p, l1.len), "leave_many");
+        buf_free(&l1); buf_free(&lm);
+    }
     buf_free(&b);
     if (!fails) printf("test_proto: all ok\n");
     return fails != 0;

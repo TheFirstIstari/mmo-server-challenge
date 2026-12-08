@@ -24,3 +24,6 @@ uint64_t fan_w_tpack(fan_w_t *w);
 uint64_t fan_w_tsend(fan_w_t *w);
 uint64_t fan_w_content(fan_w_t *w);
 uint64_t fan_w_grows(fan_w_t *w);
+uint64_t fan_w_relbig(fan_w_t *w);
+uint64_t fan_w_relmax(fan_w_t *w);
+uint64_t fan_w_tpack2(fan_w_t *w);

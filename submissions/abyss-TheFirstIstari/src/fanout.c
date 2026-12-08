@@ -17,6 +17,7 @@
 #define KEEP 155.0f
 #define NEAR 50.0f
 #define REL_SNAP_CAP (64 << 10)
+#define ENTER_CAP 128 // max INFO/enters per viewer per full (storms defer)
 #define ARENA_SIZE (16 << 20)
 #define BATCH 256
 #define DGRAM_SLOTS 64
@@ -77,9 +78,6 @@ struct fan_w {
     uint64_t tag;
     uint8_t *arena;
     size_t arena_n;
-    uint8_t slots[DGRAM_SLOTS][DGRAM_MAX];
-    uint16_t slot_len[DGRAM_SLOTS];
-    uint16_t slot_nrel[DGRAM_SLOTS];
     uint16_t *recs;
     uint32_t recs_cap;
     uint16_t *infos;
@@ -94,6 +92,8 @@ struct fan_w {
         int n;
     } b[16];
     uint64_t bytes, dgrams, viewers, drops, t_scan, t_pack, t_send, content, grows;
+    uint64_t rel_big, rel_max; // snapshots with rel_bytes > 16KB; max rel_bytes
+    uint64_t t_pack2; // pieces+plan+emit (t_pack is now framing+queue only)
 };
 
 fan_w_t *fan_w_new(void) {
@@ -122,6 +122,9 @@ uint64_t fan_w_tpack(fan_w_t *w) { return w->t_pack; }
 uint64_t fan_w_tsend(fan_w_t *w) { return w->t_send; }
 uint64_t fan_w_content(fan_w_t *w) { return w->content; }
 uint64_t fan_w_grows(fan_w_t *w) { return w->grows; }
+uint64_t fan_w_relbig(fan_w_t *w) { return w->rel_big; }
+uint64_t fan_w_relmax(fan_w_t *w) { return w->rel_max; }
+uint64_t fan_w_tpack2(fan_w_t *w) { return w->t_pack2; }
 static int stats_on(void) {
     static int st = -1;
     if (st < 0) {
@@ -245,8 +248,12 @@ static inline void scan_emit_full(scan_ctx_t *c, uint32_t k) {
     } else {
         float dx = g_x[k] - c->vx, dy = g_y[k] - c->vy;
         if (dx * dx + dy * dy > AOI * AOI) return;
-        w->stamp[q] = c->kept | id;
         PUSH(w->recs, w->recs_cap, c->nrec, q);
+        // Cap enters per full: storm overflow defers (records still flow;
+        // the next full re-detects). Flattens INFO storms ~4x; far records
+        // for deferred players still arrive every full (the 5 Hz floor).
+        if (c->ninfo >= ENTER_CAP) return;
+        w->stamp[q] = c->kept | id;
         PUSH(w->infos, w->infos_cap, c->ninfo, q);
         vis_add(c->w, c->s, c->v, q);
     }
@@ -361,16 +368,8 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
     uint64_t tv1 = tv0 ? now_ns() : 0;
 
     // 4. INFO + LEAVE frames into stage (after tick's frames: WELCOME first)
-    for (uint32_t i = 0; i < c.ninfo; i++) {
-        uint16_t q = w->infos[i];
-        s_info(&sess->stage, s->ids[q], s->names + (size_t)q * 17, s->nlen[q]);
-    }
-    for (uint32_t i = 0; i < nleave;) {
-        uint16_t m = (uint16_t)((nleave - i > LEAVE_MAX_PER_FRAME) ? LEAVE_MAX_PER_FRAME : nleave - i);
-        size_t at = s_leave_begin(&sess->stage, tick);
-        for (uint16_t k = 0; k < m; k++) put_u32(&sess->stage, w->leaves[i++]);
-        s_leave_end(&sess->stage, at, m);
-    }
+    s_info_many(&sess->stage, s->ids, s->names, s->nlen, w->infos, c.ninfo);
+    s_leave_many(&sess->stage, tick, w->leaves, nleave);
 
     // 5. pack stage frames into <=1300 B messages (whole frames each).
     // Stage frames are contiguous, so queue slices directly (one copy).
@@ -396,6 +395,7 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
         sess->stage.len = 0;
     }
 packed:;
+    uint64_t tvA = tv0 ? now_ns() : 0;
     // 6. collect reliable pieces (in seq order, <=64 KB/snapshot)
     struct { uint8_t *p; uint16_t len; uint32_t seq; } pieces[64];
     int npiece = 0;
@@ -417,84 +417,71 @@ packed:;
         rel_bytes += sess->uq[at].len;
         npiece++;
     }
-    // 7. datagrams into slots: rel pieces, STATE (<=100/frame), TICK_END.
-    // Slots (64) exceed any realistic snapshot (rel <= 64KB ~= 47, STATE
-    // bounded by visible density); overflow degrades to delayed resends
-    // and dropped records, but TICK_END is always emitted.
+    if (rel_bytes > 16384) w->rel_big++;
+    if (rel_bytes > w->rel_max) w->rel_max = rel_bytes;
+    // 7. plan segments (lengths only): rel pieces, STATE frames (100-rec
+    // splits, deterministic from the rec index), TICK_END. DGRAM_SLOTS
+    // bounds any snapshot; overflow degrades to delayed resends and dropped
+    // records, but TICK_END is always emitted (nd >= 1 below, always).
+    struct { uint16_t rs, rn, nrel; uint32_t fs, fn; uint16_t len; uint8_t te; } segs[DGRAM_SLOTS];
     int nd = 0, full = 0;
     size_t dl = 0;
-    uint16_t dnrel = 0;
-    uint8_t *dp = w->slots[0] + DATA_HDR;
-#define FLUSH_DGRAM() do { \
-        w->slot_len[nd] = (uint16_t)(DATA_HDR + dl); \
-        w->slot_nrel[nd] = dnrel; \
+    uint16_t srs = 0, srn = 0, snrel = 0; // open segment: rel start/count
+    uint32_t sfs = 0, sfn = 0;            // open segment: STATE-frame start/count
+    int ste = 0;                          // open segment has TICK_END
+#define FLUSH_PLAN() do { \
+        segs[nd].rs = srs; segs[nd].rn = srn; segs[nd].nrel = snrel; \
+        segs[nd].fs = sfs; segs[nd].fn = sfn; \
+        segs[nd].len = (uint16_t)(DATA_HDR + dl); segs[nd].te = (uint8_t)ste; \
         if (++nd == DGRAM_SLOTS) full = 1; \
-        else { dp = w->slots[nd] + DATA_HDR; dl = 0; dnrel = 0; } \
+        else { dl = 0; srs = srn = snrel = 0; sfs = sfn = 0; ste = 0; } \
     } while (0)
+#define SEG_OPEN_EMPTY() (!srn && !sfn && !ste)
     for (int i = 0; i < npiece && !full; i++) {
         size_t need = 6 + pieces[i].len;
-        if (dl + need > DGRAM_MAX - DATA_HDR) FLUSH_DGRAM();
+        if (dl + need > DGRAM_MAX - DATA_HDR) FLUSH_PLAN();
         if (full) break; // stamped pieces resend in 5 ticks, in order
-        wr32le(dp + dl, pieces[i].seq);
-        wr16le(dp + dl + 4, pieces[i].len);
-        memcpy(dp + dl + 6, pieces[i].p, pieces[i].len);
-        dl += need;
-        dnrel++;
+        if (SEG_OPEN_EMPTY()) srs = (uint16_t)i;
+        srn++; snrel++; dl += need;
     }
-    for (uint32_t i = 0; i < c.nrec && !full;) {
-        uint16_t m = (uint16_t)((c.nrec - i > STATE_MAX_PER_FRAME) ? STATE_MAX_PER_FRAME : c.nrec - i);
+    for (uint32_t f = 0, r = 0; r < c.nrec && !full; f++) {
+        uint16_t m = (uint16_t)((c.nrec - r > STATE_MAX_PER_FRAME) ? STATE_MAX_PER_FRAME : c.nrec - r);
         size_t need = 2 + 1 + 4 + 2 + (size_t)m * STATE_RECORD;
-        if (dl + need > DGRAM_MAX - DATA_HDR) FLUSH_DGRAM();
+        if (dl + need > DGRAM_MAX - DATA_HDR) FLUSH_PLAN();
         if (full) break;
-        wr16le(dp + dl, (uint16_t)(1 + 4 + 2 + m * STATE_RECORD));
-        dp[dl + 2] = S_STATE;
-        wr32le(dp + dl + 3, tick);
-        wr16le(dp + dl + 7, m);
-        size_t rp = dl + 9;
-        for (uint16_t k = 0; k < m; k++) {
-            memcpy(dp + rp, &s->hot[w->recs[i++]], STATE_RECORD);
-            rp += STATE_RECORD;
-        }
-        dl = rp;
+        if (SEG_OPEN_EMPTY()) sfs = f;
+        sfn++; dl += need; r += m;
     }
-    { // TICK_END (always, even at the cost of the last STATE dgram)
+    { // TICK_END (always, even at the cost of the last segment)
         size_t need = 21;
         if (full) {
-            nd--; // evict last dgram for room (rel inside resends in 5 ticks)
-            dp = w->slots[nd] + DATA_HDR; dl = 0; dnrel = 0;
+            nd--; // evict last seg for room (rel inside resends in 5 ticks)
+            dl = 0; srs = srn = snrel = 0; sfs = sfn = 0; ste = 0;
         } else if (dl + need > DGRAM_MAX - DATA_HDR) {
-            FLUSH_DGRAM();
+            FLUSH_PLAN();
             if (full) {
                 nd--;
-                dp = w->slots[nd] + DATA_HDR; dl = 0; dnrel = 0;
+                dl = 0; srs = srn = snrel = 0; sfs = sfn = 0; ste = 0;
             }
         }
-        wr16le(dp + dl, (uint16_t)(need - 2));
-        dp[dl + 2] = S_TICK_END;
-        wr32le(dp + dl + 3, tick);
-        wr32le(dp + dl + 7, s->move_seq[v]);
-        wrf32le(dp + dl + 11, vx);
-        wrf32le(dp + dl + 15, vy);
-        dp[dl + 19] = s->flags[v];
-        dp[dl + 20] = s->layers[v];
-        dl += need;
+        ste = 1; dl += need;
     }
-    FLUSH_DGRAM();
-#undef FLUSH_DGRAM
-    if (!nd) return;
+    FLUSH_PLAN();
+#undef FLUSH_PLAN
+#undef SEG_OPEN_EMPTY
     // 8. emit in BUILD order (reliable, STATE, TICK_END last — the client
     // closes the tick at TICK_END, so sorting by size would turn records
     // into misses). GSO pads all-but-last to the max instead.
     uint16_t first = 0;
     size_t content = 0;
     for (int i = 0; i < nd; i++) {
-        if (w->slot_len[i] > first) first = w->slot_len[i];
-        content += w->slot_len[i];
+        if (segs[i].len > first) first = segs[i].len;
+        content += segs[i].len;
     }
     w->content += content;
     size_t total = 0;
     for (int i = 0; i < nd; i++)
-        total += (i < nd - 1) ? first : w->slot_len[i];
+        total += (i < nd - 1) ? first : segs[i].len;
     if (w->arena_n + total + 64 > ARENA_SIZE) {
         for (int p = 0; p < 16; p++)
             if (w->b[p].n) batch_flush(w, p, fds);
@@ -504,12 +491,44 @@ packed:;
     size_t off = 0;
     uint32_t ack = atomic_load_explicit(&sess->recv_next, memory_order_relaxed);
     for (int i = 0; i < nd; i++) {
-        size_t L = (i < nd - 1) ? first : w->slot_len[i];
+        size_t L = (i < nd - 1) ? first : segs[i].len;
         uint8_t *dst = base + off;
-        memcpy(dst + DATA_HDR, w->slots[i] + DATA_HDR, w->slot_len[i] - DATA_HDR);
-        if (L > w->slot_len[i]) memset(dst + w->slot_len[i], 0, L - w->slot_len[i]);
+        size_t p = DATA_HDR;
+        for (uint16_t k = 0; k < segs[i].rn; k++) {
+            wr32le(dst + p, pieces[segs[i].rs + k].seq);
+            wr16le(dst + p + 4, pieces[segs[i].rs + k].len);
+            memcpy(dst + p + 6, pieces[segs[i].rs + k].p, pieces[segs[i].rs + k].len);
+            p += 6 + pieces[segs[i].rs + k].len;
+        }
+        for (uint32_t f = 0; f < segs[i].fn; f++) {
+            uint32_t r0 = (segs[i].fs + f) * STATE_MAX_PER_FRAME;
+            uint32_t left = c.nrec - r0;
+            uint16_t m = (uint16_t)(left > STATE_MAX_PER_FRAME ? STATE_MAX_PER_FRAME : left);
+            wr16le(dst + p, (uint16_t)(1 + 4 + 2 + m * STATE_RECORD));
+            dst[p + 2] = S_STATE;
+            wr32le(dst + p + 3, tick);
+            wr16le(dst + p + 7, m);
+            size_t rp = p + 9;
+            for (uint16_t k = 0; k < m; k++) {
+                memcpy(dst + rp, &s->hot[w->recs[r0 + k]], STATE_RECORD);
+                rp += STATE_RECORD;
+            }
+            p = rp;
+        }
+        if (segs[i].te) {
+            wr16le(dst + p, 19);
+            dst[p + 2] = S_TICK_END;
+            wr32le(dst + p + 3, tick);
+            wr32le(dst + p + 7, s->move_seq[v]);
+            wrf32le(dst + p + 11, vx);
+            wrf32le(dst + p + 15, vy);
+            dst[p + 19] = s->flags[v];
+            dst[p + 20] = s->layers[v];
+            p += 21;
+        }
+        if (L > segs[i].len) memset(dst + segs[i].len, 0, L - segs[i].len);
         data_hdr(dst, sess->id, ack, tick, rel_next_out, (uint8_t)i, (uint8_t)nd);
-        wr16le(dst + 19, w->slot_nrel[i]);
+        wr16le(dst + 19, segs[i].nrel);
         off += L;
     }
     w->arena_n += off;
@@ -543,7 +562,7 @@ packed:;
     w->bytes += off;
     w->dgrams += (uint64_t)nd;
     w->viewers++;
-    if (tv0) { w->t_scan += tv1 - tv0; w->t_pack += now_ns() - tv1; }
+    if (tv0) { uint64_t tv2 = now_ns(); w->t_scan += tv1 - tv0; w->t_pack += tvA - tv1; w->t_pack2 += tv2 - tvA; }
 }
 
 static void batch_flush(fan_w_t *w, int port, const int *fds) {

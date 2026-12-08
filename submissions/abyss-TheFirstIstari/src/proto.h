@@ -68,6 +68,9 @@ void s_welcome(buf_t *b, uint32_t id, uint32_t tick, float x, float y,
 size_t s_leave_begin(buf_t *b, uint32_t tick);
 void s_leave_end(buf_t *b, size_t npos, uint16_t n);
 void s_info(buf_t *b, uint32_t id, const char *name, size_t nlen);
+void s_info_many(buf_t *b, const uint32_t *ids, const char *names,
+                 const uint8_t *nlen, const uint16_t *slots, uint32_t n);
+void s_leave_many(buf_t *b, uint32_t tick, const uint32_t *ids, uint32_t n);
 void s_result(buf_t *b, uint32_t seq, uint16_t outcome, uint64_t balance);
 void s_hotspot(buf_t *b, uint32_t tick, float x, float y, float radius);
 void s_tick_end(buf_t *b, uint32_t tick, uint32_t last_move, float x, float y,

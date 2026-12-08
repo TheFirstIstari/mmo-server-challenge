@@ -275,7 +275,7 @@ int net_run(cfg_t *cfg) {
     uint32_t tick = 0;
     uint64_t last_hk = (uint64_t)-1, last_stat = boot;
     uint32_t last_ptick = 0;
-    uint64_t last_psc = 0, last_ppk = 0, last_psd = 0, last_grw = 0, last_blobm = 0;
+    uint64_t last_psc = 0, last_ppk = 0, last_ppk2 = 0, last_psd = 0, last_grw = 0, last_blobm = 0;
     for (;;) {
         next.tv_nsec += 50000000;
         if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
@@ -313,31 +313,37 @@ int net_run(cfg_t *cfg) {
         uint64_t t3 = now_ns();
         if (n.stats && t3 - last_stat >= 1000000000ULL) {
             last_stat = t3;
-            uint64_t txb = 0, txd = 0, txdrop = 0, psc = 0, ppk = 0, psd = 0, ctx = 0, grw = 0;
+            uint64_t txb = 0, txd = 0, txdrop = 0, psc = 0, ppk = 0, ppk2 = 0, psd = 0, ctx = 0, grw = 0;
+            uint64_t rbig = 0, rmax = 0;
             for (int i = 0; i < n.n_fan; i++) {
                 txb += fan_w_bytes(n.fanw[i]);
                 txd += fan_w_dgrams(n.fanw[i]);
                 txdrop += fan_w_drops(n.fanw[i]);
                 psc += fan_w_tscan(n.fanw[i]);
                 ppk += fan_w_tpack(n.fanw[i]);
+                ppk2 += fan_w_tpack2(n.fanw[i]);
                 psd += fan_w_tsend(n.fanw[i]);
                 ctx += fan_w_content(n.fanw[i]);
                 grw += fan_w_grows(n.fanw[i]);
+                rbig += fan_w_relbig(n.fanw[i]);
+                if (fan_w_relmax(n.fanw[i]) > rmax) rmax = fan_w_relmax(n.fanw[i]);
             }
             double nt = (double)(tick - last_ptick ? tick - last_ptick : 1);
             uint64_t blobm = udp_stat_blobm();
             fprintf(stderr,
-                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms scan=%.1f pack=%.1f send=%.1f tx=%lluMB/%lludg drop=%llu waste=%.0f%% grows=%llu blobm=%llu\n",
+                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms scan=%.1f pack=%.1f+%.1f send=%.1f tx=%lluMB/%lludg drop=%llu waste=%.0f%% grows=%llu blobm=%llu relbig=%llu relmax=%lluKB\n",
                     tick, fan_count(), (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6,
                     (psc - last_psc) / 1e6 / nt / n.n_fan, (ppk - last_ppk) / 1e6 / nt / n.n_fan,
+                    (ppk2 - last_ppk2) / 1e6 / nt / n.n_fan,
                     (psd - last_psd) / 1e6 / nt / n.n_fan,
                     (unsigned long long)txb >> 20, (unsigned long long)txd,
                     (unsigned long long)txdrop,
                     txb ? 100.0 * (1.0 - (double)ctx / txb) : 0.0,
                     (unsigned long long)(grw - last_grw) / (unsigned long long)nt,
-                    (unsigned long long)(blobm - last_blobm) / (unsigned long long)nt);
+                    (unsigned long long)(blobm - last_blobm) / (unsigned long long)nt,
+                    (unsigned long long)rbig, (unsigned long long)rmax >> 10);
             last_ptick = tick; last_psc = psc; last_ppk = ppk; last_psd = psd;
-            last_grw = grw; last_blobm = blobm;
+            last_grw = grw; last_blobm = blobm; last_ppk2 = ppk2;
         }
         tick++;
         if (atomic_load(&g_stop)) break;

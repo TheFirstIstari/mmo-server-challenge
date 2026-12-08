@@ -141,6 +141,40 @@ void s_info(buf_t *b, uint32_t id, const char *name, size_t nlen) {
     put_str(b, name, nlen);
     frame_end(b, at);
 }
+// Frame many INFOs at once: one reserve, direct writes, no per-frame calls.
+// names are 17-byte slots, nlen precomputed. Hot during enter storms.
+void s_info_many(buf_t *b, const uint32_t *ids, const char *names,
+                 const uint8_t *nlen, const uint16_t *slots, uint32_t n) {
+    if (!n) return;
+    size_t need = 0;
+    for (uint32_t i = 0; i < n; i++) need += 8 + nlen[slots[i]];
+    buf_reserve(b, need);
+    for (uint32_t i = 0; i < n; i++) {
+        uint16_t q = slots[i];
+        uint8_t nl = nlen[q];
+        uint8_t *p = b->p + b->len;
+        wr16le(p, (uint16_t)(6 + nl));
+        p[2] = S_INFO;
+        wr32le(p + 3, ids[q]);
+        p[7] = nl;
+        memcpy(p + 8, names + (size_t)q * 17, nl);
+        b->len += 8 + nl;
+    }
+}
+// Frame many LEAVEs at once, split at LEAVE_MAX_PER_FRAME.
+void s_leave_many(buf_t *b, uint32_t tick, const uint32_t *ids, uint32_t n) {
+    for (uint32_t i = 0; i < n;) {
+        uint16_t m = (uint16_t)(n - i > LEAVE_MAX_PER_FRAME ? LEAVE_MAX_PER_FRAME : n - i);
+        buf_reserve(b, 9 + (size_t)m * 4);
+        uint8_t *p = b->p + b->len;
+        wr16le(p, (uint16_t)(7 + (size_t)m * 4));
+        p[2] = S_LEAVE;
+        wr32le(p + 3, tick);
+        wr16le(p + 7, m);
+        for (uint16_t k = 0; k < m; k++) wr32le(p + 9 + (size_t)k * 4, ids[i++]);
+        b->len += 9 + (size_t)m * 4;
+    }
+}
 void s_result(buf_t *b, uint32_t seq, uint16_t outcome, uint64_t balance) {
     size_t at = frame_begin(b, S_RESULT);
     put_u32(b, seq); put_u16(b, outcome); put_u64(b, balance);
