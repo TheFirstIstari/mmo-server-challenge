@@ -7,6 +7,7 @@ LDFLAGS = -pthread -lm
 
 SRC = $(filter-out src/test_%.c,$(wildcard src/*.c))
 TESTS = $(patsubst src/test_%.c,build/test_%,$(wildcard src/test_*.c))
+TESTS_SAN = $(patsubst src/test_%.c,build/test_%-san,$(wildcard src/test_*.c))
 
 all: bin/abyss-server
 
@@ -21,8 +22,8 @@ build/test_%: src/test_%.c $(LIB) | build
 build/test_%-san: src/test_%.c $(LIB) | build
 	$(CC) $(CSTD) -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ $^ $(LDFLAGS)
 
-test: $(TESTS)
-	for t in $(TESTS); do ./$$t || exit 1; done
+test: $(TESTS) $(TESTS_SAN)
+	for t in $(TESTS) $(TESTS_SAN); do ./$$t || exit 1; done
 
 bin build:
 	mkdir -p $@

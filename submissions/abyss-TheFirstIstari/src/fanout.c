@@ -146,6 +146,10 @@ static int stats_on(void) {
 
 // Append one enter to the visible set (realloc-rare).
 static void vis_add(fan_w_t *w, sim_t *s, uint16_t v, uint16_t q) {
+    // Unreachable guard: vis holds distinct slots only (< N <= 65535), so
+    // the 64k clamp below never binds. If it ever did, dropping the enter
+    // (a bounded visibility miss) beats smashing the heap + wrapping vis_n.
+    if (s->vis_n[v] == 65535) return;
     if (s->vis_n[v] == s->vis_cap[v]) {
         uint32_t nc = s->vis_cap[v] ? (uint32_t)s->vis_cap[v] * 2 : 16;
         if (nc > 65535) nc = 65535; // vis_n < N <= 65535 always fits

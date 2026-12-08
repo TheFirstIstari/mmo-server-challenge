@@ -65,7 +65,10 @@ function onFrames(op, dv, q, len, buf) {
     S.names.set(id, TD.decode(buf.slice(q + 5, q + 5 + m)));
   } else if (op === 0x83) { // LEAVE
     const n = dv.getUint16(q + 4, true);
-    for (let i = 0; i < n; i++) S.players.delete(dv.getUint32(q + 6 + i * 4, true));
+    for (let i = 0; i < n; i++) {
+      const id = dv.getUint32(q + 6 + i * 4, true);
+      S.players.delete(id); S.names.delete(id);
+    }
   } else if (op === 0x86) { // HOTSPOT
     S.vent = { x: dv.getFloat32(q + 4, true), y: dv.getFloat32(q + 8, true), r: dv.getFloat32(q + 12, true) };
   } else if (op === 0x85) { // RESULT
