@@ -17,8 +17,8 @@
 #define KEEP 155.0f
 #define NEAR 50.0f
 #define REL_SNAP_CAP (64 << 10)
-#define ENTER_CAP 128 // max INFO/enters per viewer per full (storms defer)
-#define ARENA_SIZE (16 << 20)
+#define ENTER_CAP 64 // max INFO/enters per viewer per full (storms defer)
+#define ARENA_SIZE (64 << 20) // storm snapshots must not force mid-shard resets
 #define BATCH 256
 #define DGRAM_SLOTS 64
 
