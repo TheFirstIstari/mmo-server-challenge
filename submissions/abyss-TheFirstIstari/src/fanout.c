@@ -20,7 +20,7 @@
 #define REL_SNAP_CAP (64 << 10)
 #define ENTER_CAP 64 // max INFO/enters per viewer per full (storms defer)
 #define ARENA_SIZE (64 << 20) // storm snapshots must not force mid-shard resets
-#define BATCH 1024 // one sendmmsg per port per tick up to ~340 viewers/port
+#define BATCH 16 // small spread flushes (ENA microburst shaping punishes big calls)
 #define DGRAM_SLOTS 64
 #define CHUNK_SEGS 42 // 42 * 1400 = 58800 < 65507 (max UDP message)
 
