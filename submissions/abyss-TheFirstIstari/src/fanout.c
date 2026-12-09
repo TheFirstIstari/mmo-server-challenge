@@ -94,6 +94,7 @@ struct fan_w {
         int n;
     } b[16];
     uint64_t bytes, dgrams, viewers, drops, t_scan, t_pack, t_send, content, grows;
+    uint64_t ncalls, callbytes, callmax; // sendmmsg calls, bytes, max bytes/call
     uint64_t rel_big, rel_max; // snapshots with rel_bytes > 16KB; max rel_bytes
     uint64_t t_pack2; // pieces+plan+emit (t_pack is now framing+queue only)
 #ifdef FAN_INSTR
@@ -125,6 +126,9 @@ uint64_t fan_w_bytes(fan_w_t *w) { return w->bytes; }
 uint64_t fan_w_dgrams(fan_w_t *w) { return w->dgrams; }
 uint64_t fan_w_viewers(fan_w_t *w) { return w->viewers; }
 uint64_t fan_w_drops(fan_w_t *w) { return w->drops; }
+uint64_t fan_w_ncalls(fan_w_t *w) { return w->ncalls; }
+uint64_t fan_w_callbytes(fan_w_t *w) { return w->callbytes; }
+uint64_t fan_w_callmax(fan_w_t *w) { return w->callmax; }
 uint64_t fan_w_tscan(fan_w_t *w) { return w->t_scan; }
 uint64_t fan_w_tpack(fan_w_t *w) { return w->t_pack; }
 uint64_t fan_w_tsend(fan_w_t *w) { return w->t_send; }
@@ -673,6 +677,13 @@ static void batch_flush(fan_w_t *w, int port, const int *fds) {
     int n = w->b[port].n;
     if (!n) return;
     uint64_t ts0 = stats_on() ? now_ns() : 0;
+    if (ts0) { // burst shape (ENA microburst shaping punishes big calls)
+        size_t cb = 0;
+        for (int i = 0; i < n; i++) cb += w->b[port].v[i].iov_len;
+        w->ncalls++;
+        w->callbytes += cb;
+        if (cb > w->callmax) w->callmax = cb;
+    }
 #ifdef __linux__
     int rc = sendmmsg(fds[port], (struct mmsghdr *)w->b[port].m, (unsigned)n, 0);
     w->drops += (uint64_t)(rc < 0 ? n : n - rc); // reliability covers resends

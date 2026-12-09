@@ -277,6 +277,7 @@ int net_run(cfg_t *cfg) {
     uint64_t last_hk = (uint64_t)-1, last_stat = boot;
     uint32_t last_ptick = 0;
     uint64_t last_psc = 0, last_ppk = 0, last_ppk2 = 0, last_psd = 0, last_grw = 0, last_blobm = 0;
+    uint64_t last_ncl = 0, last_cby = 0;
     uint64_t md = 0, ms = 0, mf = 0; // per-tick maxima this second
     uint64_t ad = 0, as = 0, af = 0; // per-tick sums this second
     for (;;) {
@@ -319,9 +320,8 @@ int net_run(cfg_t *cfg) {
         if (t3 - t2 > mf) mf = t3 - t2;
         ad += t1 - t0; as += t2 - t1; af += t3 - t2;
         if (n.stats && t3 - last_stat >= 1000000000ULL) {
-            last_stat = t3;
             uint64_t txb = 0, txd = 0, txdrop = 0, psc = 0, ppk = 0, ppk2 = 0, psd = 0, ctx = 0, grw = 0;
-            uint64_t rbig = 0, rmax = 0;
+            uint64_t rbig = 0, rmax = 0, ncl = 0, cby = 0, cmx = 0;
 #ifdef FAN_INSTR
             fan_instr_t fi = {0};
 #endif
@@ -329,6 +329,9 @@ int net_run(cfg_t *cfg) {
                 txb += fan_w_bytes(n.fanw[i]);
                 txd += fan_w_dgrams(n.fanw[i]);
                 txdrop += fan_w_drops(n.fanw[i]);
+                ncl += fan_w_ncalls(n.fanw[i]);
+                cby += fan_w_callbytes(n.fanw[i]);
+                if (fan_w_callmax(n.fanw[i]) > cmx) cmx = fan_w_callmax(n.fanw[i]);
                 psc += fan_w_tscan(n.fanw[i]);
                 ppk += fan_w_tpack(n.fanw[i]);
                 ppk2 += fan_w_tpack2(n.fanw[i]);
@@ -346,7 +349,7 @@ int net_run(cfg_t *cfg) {
             double nt = (double)(tick - last_ptick ? tick - last_ptick : 1);
             uint64_t blobm = udp_stat_blobm();
             fprintf(stderr,
-                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms max=%.0f/%.0f/%.0f scan=%.1f pack=%.1f+%.1f send=%.1f tx=%lluMB/%lludg drop=%llu waste=%.0f%% grows=%llu blobm=%llu relbig=%llu relmax=%lluKB\n",
+                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms max=%.0f/%.0f/%.0f scan=%.1f pack=%.1f+%.1f send=%.1f tx=%lluMB/%lludg drop=%llu waste=%.0f%% grows=%llu blobm=%llu relbig=%llu relmax=%lluKB sndn=%llu sndavg=%lluKB sndmax=%lluKB\n",
                     tick, fan_count(), ad / 1e6 / nt, as / 1e6 / nt, af / 1e6 / nt,
                     md / 1e6, ms / 1e6, mf / 1e6,
                     (psc - last_psc) / 1e6 / nt / n.n_fan, (ppk - last_ppk) / 1e6 / nt / n.n_fan,
@@ -357,7 +360,10 @@ int net_run(cfg_t *cfg) {
                     txb ? 100.0 * (1.0 - (double)ctx / txb) : 0.0,
                     (unsigned long long)(grw - last_grw) / (unsigned long long)nt,
                     (unsigned long long)(blobm - last_blobm) / (unsigned long long)nt,
-                    (unsigned long long)rbig, (unsigned long long)rmax >> 10);
+                    (unsigned long long)rbig, (unsigned long long)rmax >> 10,
+                    (unsigned long long)((ncl - last_ncl) / (unsigned long long)nt),
+                    ncl > last_ncl ? (unsigned long long)((cby - last_cby) / (ncl - last_ncl)) >> 10 : 0,
+                    (unsigned long long)cmx >> 10);
 #ifdef FAN_INSTR
             fprintf(stderr,
                     "  instr filt=%.1fms emit=%.1fms due=%.1fms ret=%.1fms cand=%.1fM duescan=%.1fM duehit=%.1fM\n",
@@ -371,6 +377,7 @@ int net_run(cfg_t *cfg) {
 #endif
             last_ptick = tick; last_psc = psc; last_ppk = ppk; last_psd = psd;
             last_grw = grw; last_blobm = blobm; last_ppk2 = ppk2;
+            last_ncl = ncl; last_cby = cby;
             md = ms = mf = ad = as = af = 0;
         }
         tick++;
