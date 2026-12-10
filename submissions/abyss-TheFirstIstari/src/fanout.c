@@ -111,7 +111,7 @@ fan_w_t *fan_w_new(void) {
     w->leaves = malloc(1024 * sizeof *w->leaves);
     if (!w->arena || !w->recs || !w->infos || !w->leaves) die("fan_w oom\n");
 #ifdef __linux__
-    madvise(w->arena, ARENA_SIZE, MADV_HUGEPAGE); // hint only, fails silently
+    madvise(w->arena, ARENA_SIZE, MADV_NOHUGEPAGE); // THP collapse stalls tail ticks on shared hosts
 #endif
     w->recs_cap = w->infos_cap = w->leaves_cap = 1024;
     w->tag = 1;
