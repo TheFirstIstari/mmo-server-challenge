@@ -280,11 +280,18 @@ int net_run(cfg_t *cfg) {
     uint64_t last_ncl = 0, last_cby = 0;
     uint64_t md = 0, ms = 0, mf = 0; // per-tick maxima this second
     uint64_t ad = 0, as = 0, af = 0; // per-tick sums this second
+    uint64_t mwake = 0, nlate = 0; // max wake lateness, ticks >10ms late
     for (;;) {
         next.tv_nsec += 50000000;
         if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
         uint64_t t0 = now_ns();
+        { // wake lateness (steal/scheduler stalls hide here, not in fan)
+            uint64_t due = (uint64_t)next.tv_sec * 1000000000ULL + (uint64_t)next.tv_nsec;
+            uint64_t late = t0 > due ? t0 - due : 0;
+            if (late > mwake) mwake = late;
+            if (late > 10000000ULL) nlate++;
+        }
         // zombies from last tick (no thread references them now)
         for (size_t i = 0; i < n.zn; i++) {
             sess_free_all(n.zombies[i]);
@@ -320,6 +327,7 @@ int net_run(cfg_t *cfg) {
         if (t3 - t2 > mf) mf = t3 - t2;
         ad += t1 - t0; as += t2 - t1; af += t3 - t2;
         if (n.stats && t3 - last_stat >= 1000000000ULL) {
+            last_stat = t3; // KEEP! lost twice to block edits (spam + useless max)
             uint64_t txb = 0, txd = 0, txdrop = 0, psc = 0, ppk = 0, ppk2 = 0, psd = 0, ctx = 0, grw = 0;
             uint64_t rbig = 0, rmax = 0, ncl = 0, cby = 0, cmx = 0;
 #ifdef FAN_INSTR
@@ -349,9 +357,9 @@ int net_run(cfg_t *cfg) {
             double nt = (double)(tick - last_ptick ? tick - last_ptick : 1);
             uint64_t blobm = udp_stat_blobm();
             fprintf(stderr,
-                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms max=%.0f/%.0f/%.0f scan=%.1f pack=%.1f+%.1f send=%.1f tx=%lluMB/%lludg drop=%llu waste=%.0f%% grows=%llu blobm=%llu relbig=%llu relmax=%lluKB sndn=%llu sndavg=%lluKB sndmax=%lluKB\n",
+                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms max=%.0f/%.0f/%.0f wake=%.0fms/%llu scan=%.1f pack=%.1f+%.1f send=%.1f tx=%lluMB/%lludg drop=%llu waste=%.0f%% grows=%llu blobm=%llu relbig=%llu relmax=%lluKB sndn=%llu sndavg=%lluKB sndmax=%lluKB\n",
                     tick, fan_count(), ad / 1e6 / nt, as / 1e6 / nt, af / 1e6 / nt,
-                    md / 1e6, ms / 1e6, mf / 1e6,
+                    md / 1e6, ms / 1e6, mf / 1e6, mwake / 1e6, (unsigned long long)nlate,
                     (psc - last_psc) / 1e6 / nt / n.n_fan, (ppk - last_ppk) / 1e6 / nt / n.n_fan,
                     (ppk2 - last_ppk2) / 1e6 / nt / n.n_fan,
                     (psd - last_psd) / 1e6 / nt / n.n_fan,
@@ -379,6 +387,7 @@ int net_run(cfg_t *cfg) {
             last_grw = grw; last_blobm = blobm; last_ppk2 = ppk2;
             last_ncl = ncl; last_cby = cby;
             md = ms = mf = ad = as = af = 0;
+            mwake = 0; nlate = 0;
         }
         tick++;
         if (atomic_load(&g_stop)) break;
