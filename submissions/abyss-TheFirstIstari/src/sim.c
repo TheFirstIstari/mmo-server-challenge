@@ -1,5 +1,6 @@
 // Simulation core.
 #include "sim.h"
+#include "terrain.h"
 #include "util.h"
 #include <math.h>
 
@@ -18,7 +19,7 @@ void sim_free(sim_t *s) {
     for (uint32_t i = 0; i < (uint32_t)s->cap * 4; i++) free(s->vis[i]);
     free(s->alive); free(s->ids); free(s->xs); free(s->ys);
     free(s->dxs); free(s->dys); free(s->move_seq); free(s->flags);
-    free(s->layers); free(s->use_last); free(s->use_total); free(s->names);
+    free(s->layers); free(s->unlocked); free(s->use_last); free(s->use_total); free(s->names);
     free(s->nlen); free(s->hot);
     free(s->sess); free(s->vis); free(s->vis_n); free(s->vis_cap);
     free(s->free);
@@ -32,7 +33,7 @@ static int sim_grow(sim_t *s) {
     if (!p) { return 0; } s->f = p; } while (0)
     G(alive, uint8_t); G(ids, uint32_t);
     G(xs, float); G(ys, float); G(dxs, float); G(dys, float);
-    G(move_seq, uint32_t); G(flags, uint8_t); G(layers, uint8_t);
+    G(move_seq, uint32_t); G(flags, uint8_t); G(layers, uint8_t); G(unlocked, uint8_t);
     G(use_last, int32_t); G(use_total, uint64_t);
     { char *p = realloc(s->names, (size_t)cap * 17); if (!p) { return 0; } s->names = p; }
     G(nlen, uint8_t); G(hot, phot_t);
@@ -61,12 +62,19 @@ uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y
     if (nid == 0) nid = s->next_id++; // ids non-zero
     s->alive[slot] = 1;
     s->ids[slot] = nid;
-    s->xs[slot] = (float)(rng_f64(&s->rng) * 10000.0);
-    s->ys[slot] = (float)(rng_f64(&s->rng) * 10000.0);
+    float sx = (float)(rng_f64(&s->rng) * 10000.0), sy = (float)(rng_f64(&s->rng) * 10000.0);
+    if (terrain_loaded()) { // spawns must allow layer 0 (bots check every WELCOME)
+        for (int t = 0; t < 100 && !(terrain_cell_f32(sx, sy) & 1); t++) {
+            sx = (float)(rng_f64(&s->rng) * 10000.0);
+            sy = (float)(rng_f64(&s->rng) * 10000.0);
+        }
+    }
+    s->xs[slot] = sx; s->ys[slot] = sy;
     s->dxs[slot] = s->dys[slot] = 0;
     s->move_seq[slot] = 0;
     s->flags[slot] = 0;
     s->layers[slot] = 0;
+    s->unlocked[slot] = terrain_free();
     s->use_last[slot] = -1000000;
     s->use_total[slot] = 0;
     if (name && name[0])
@@ -126,10 +134,7 @@ void sim_step(sim_t *s) {
             s->dxs[i] = s->dys[i] = 0;
             continue;
         }
-        float nx = s->xs[i] + 5.0f * (dx / len);
-        float ny = s->ys[i] + 5.0f * (dy / len);
-        s->xs[i] = nx < 0 ? 0 : nx > WORLD_SIZE ? WORLD_SIZE : nx;
-        s->ys[i] = ny < 0 ? 0 : ny > WORLD_SIZE ? WORLD_SIZE : ny;
+        terrain_step(s->xs[i], s->ys[i], dx / len, dy / len, s->layers[i], &s->xs[i], &s->ys[i]);
     }
 }
 void sim_refresh_hot(sim_t *s) {
@@ -141,7 +146,7 @@ void sim_refresh_hot(sim_t *s) {
         s->hot[i].flags = s->flags[i];
     }
 }
-// splitmix draw + reflection, f64 exactly per spec
+// splitmix draw + reflection, f64 exactly per spec (+ terrain redraw/snap)
 static double hdraw(rng_t *r) { return rng_f64(r); }
 static double reflect(double c) {
     double t = fmod(c - 500.0, 18000.0);
@@ -154,12 +159,31 @@ static void hotspot_advance(sim_t *s, uint64_t k) {
         double u = hdraw(&s->hrng), v = hdraw(&s->hrng);
         s->hx = 500.0 + 9000.0 * u;
         s->hy = 500.0 + 9000.0 * v;
+        if (terrain_loaded()) {
+            for (int t = 0; t < 999 && !terrain_hot_ok(s->hx, s->hy); t++) {
+                u = hdraw(&s->hrng); v = hdraw(&s->hrng);
+                s->hx = 500.0 + 9000.0 * u;
+                s->hy = 500.0 + 9000.0 * v;
+            }
+            if (!terrain_hot_ok(s->hx, s->hy))
+                terrain_snap_hotspot(s->hx, s->hy, &s->hx, &s->hy);
+        }
         s->hk = 0;
     }
     while (s->hk < k) {
+        double x0 = s->hx, y0 = s->hy;
         double a = 2.0 * 3.141592653589793 * hdraw(&s->hrng);
-        s->hx = reflect(s->hx + cos(a) * 3000.0);
-        s->hy = reflect(s->hy + sin(a) * 3000.0);
+        s->hx = reflect(x0 + cos(a) * 3000.0);
+        s->hy = reflect(y0 + sin(a) * 3000.0);
+        if (terrain_loaded()) {
+            for (int t = 0; t < 999 && !terrain_hot_ok(s->hx, s->hy); t++) {
+                a = 2.0 * 3.141592653589793 * hdraw(&s->hrng);
+                s->hx = reflect(x0 + cos(a) * 3000.0);
+                s->hy = reflect(y0 + sin(a) * 3000.0);
+            }
+            if (!terrain_hot_ok(s->hx, s->hy))
+                terrain_snap_hotspot(s->hx, s->hy, &s->hx, &s->hy);
+        }
         s->hk++;
     }
 }

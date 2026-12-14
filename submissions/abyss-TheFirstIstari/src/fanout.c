@@ -1,15 +1,11 @@
-// Fan-out: counting-sort grid (tick) + viewer shards (workers).
+// Fan-out: counting-sort grid (tick) + port shards (workers pack TxBlocks).
 #include "fanout.h"
+#include "tx.h"
 #include "util.h"
 #include <errno.h>
 #include <math.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/mman.h>
-#include <sys/uio.h>
-#ifdef __linux__
-#include <netinet/udp.h> // UDP_SEGMENT
-#endif
+#include <netinet/in.h>
 
 #define GRID 400
 #define CELL 25.0f
@@ -19,13 +15,8 @@
 #define NEAR 50.0f
 #define REL_SNAP_CAP (64 << 10)
 #define ENTER_CAP 64 // max INFO/enters per viewer per full (storms defer)
-#define ARENA_SIZE (64 << 20) // storm snapshots must not force mid-shard resets
-#define BATCH 16 // small spread flushes (ENA microburst shaping punishes big calls)
 #define DGRAM_SLOTS 64
-#define CHUNK_SEGS 42 // 42 * 1400 = 58800 < 65507 (max UDP message)
 
-// Layout-identical to struct mmsghdr everywhere (macOS SDKs vary).
-typedef struct { struct msghdr h; unsigned int l; } fan_mmsg;
 static uint32_t g_start[NCELL + 1];
 static uint32_t g_cur[NCELL + 1];
 static uint16_t *g_items;
@@ -78,23 +69,13 @@ struct fan_w {
     uint64_t *stamp;
     uint32_t stamp_cap;
     uint64_t tag;
-    uint8_t *arena;
-    size_t arena_n;
     uint16_t *recs;
     uint32_t recs_cap;
     uint16_t *infos;
     uint32_t infos_cap;
     uint32_t *leaves;
     uint32_t leaves_cap;
-    struct {
-        fan_mmsg m[BATCH];
-        struct iovec v[BATCH];
-        uint16_t seg0[BATCH]; // first-segment size (GSO / split send)
-        uint8_t nseg[BATCH];
-        int n;
-    } b[16];
-    uint64_t bytes, dgrams, viewers, drops, t_scan, t_pack, t_send, content, grows;
-    uint64_t ncalls, callbytes, callmax; // sendmmsg calls, bytes, max bytes/call
+    uint64_t bytes, dgrams, viewers, t_scan, t_pack, content, grows;
     uint64_t rel_big, rel_max; // snapshots with rel_bytes > 16KB; max rel_bytes
     uint64_t t_pack2; // pieces+plan+emit (t_pack is now framing+queue only)
 #ifdef FAN_INSTR
@@ -105,33 +86,24 @@ struct fan_w {
 fan_w_t *fan_w_new(void) {
     fan_w_t *w = calloc(1, sizeof *w);
     if (!w) die("fan_w oom\n");
-    w->arena = malloc(ARENA_SIZE);
     w->recs = malloc(1024 * sizeof *w->recs);
     w->infos = malloc(1024 * sizeof *w->infos);
     w->leaves = malloc(1024 * sizeof *w->leaves);
-    if (!w->arena || !w->recs || !w->infos || !w->leaves) die("fan_w oom\n");
-#ifdef __linux__
-    madvise(w->arena, ARENA_SIZE, MADV_NOHUGEPAGE); // THP collapse stalls tail ticks on shared hosts
-#endif
+    if (!w->recs || !w->infos || !w->leaves) die("fan_w oom\n");
     w->recs_cap = w->infos_cap = w->leaves_cap = 1024;
     w->tag = 1;
     return w;
 }
 void fan_w_free(fan_w_t *w) {
-    free(w->stamp); free(w->arena);
+    free(w->stamp);
     free(w->recs); free(w->infos); free(w->leaves);
     free(w);
 }
 uint64_t fan_w_bytes(fan_w_t *w) { return w->bytes; }
 uint64_t fan_w_dgrams(fan_w_t *w) { return w->dgrams; }
 uint64_t fan_w_viewers(fan_w_t *w) { return w->viewers; }
-uint64_t fan_w_drops(fan_w_t *w) { return w->drops; }
-uint64_t fan_w_ncalls(fan_w_t *w) { return w->ncalls; }
-uint64_t fan_w_callbytes(fan_w_t *w) { return w->callbytes; }
-uint64_t fan_w_callmax(fan_w_t *w) { return w->callmax; }
 uint64_t fan_w_tscan(fan_w_t *w) { return w->t_scan; }
 uint64_t fan_w_tpack(fan_w_t *w) { return w->t_pack; }
-uint64_t fan_w_tsend(fan_w_t *w) { return w->t_send; }
 uint64_t fan_w_content(fan_w_t *w) { return w->content; }
 uint64_t fan_w_grows(fan_w_t *w) { return w->grows; }
 uint64_t fan_w_relbig(fan_w_t *w) { return w->rel_big; }
@@ -263,9 +235,7 @@ static inline void scan_emit_full(scan_ctx_t *c, uint32_t k) {
     uint32_t id = g_id[k];
     if (w->stamp[q] == (c->was | id)) {
         w->stamp[q] = c->kept | id;
-        float dx = g_x[k] - c->vx, dy = g_y[k] - c->vy;
-        if (dx * dx + dy * dy <= NEAR * NEAR || ((c->tick + id) & 3) == 0)
-            PUSH(w->recs, w->recs_cap, c->nrec, q);
+        PUSH(w->recs, w->recs_cap, c->nrec, q); // viewer-stagger: full sends all
     } else {
         float dx = g_x[k] - c->vx, dy = g_y[k] - c->vy;
         if (dx * dx + dy * dy > AOI * AOI) return;
@@ -352,9 +322,9 @@ static void scan_circle(scan_ctx_t *c) {
     }
 }
 
-static void batch_flush(fan_w_t *w, int port, const int *fds);
 
 static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const int *fds) {
+    (void)fds; // sends go through TxBlocks now
     session_t *sess = s->sess[v];
     if (!sess || atomic_load(&sess->dead)) return;
     uint64_t tv0 = stats_on() ? now_ns() : 0;
@@ -424,43 +394,8 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
             c.skip = 1;
         }
         scan_circle(&c);
-        size_t li = VISP(v, tick & 3); // this tick's due list: no gate needed
-        visent_t *vis = s->vis[li]; // vis_add may have reallocated
-        uint32_t vn = s->vis_n[li];
-#ifdef FAN_INSTR
-        uint64_t d0 = now_ns();
-        w->n_due += vn;
-#endif
-        for (uint32_t i = 0; i < vn;) {
-            uint32_t eid = vis[i].id;
-#ifdef FAN_INSTR
-            w->n_duehit++;
-#endif
-            uint16_t q = vis[i].slot; // entered id: sequential, no hot load
-            const phot_t *h = &s->hot[q];
-            uint32_t id = h->id;
-            if (!id || id != eid) { // gone or slot reused: LEAVE (no enter:
-                PUSH(w->leaves, w->leaves_cap, nleave, eid); // the full enters)
-                w->stamp[q] = 0; // invalidate: re-enters must re-INFO
-                vis[i] = vis[--vn];
-                continue;
-            }
-            float dx = h->x - vx, dy = h->y - vy;
-            float d2 = dx * dx + dy * dy;
-            if (d2 > KEEP * KEEP) {
-                PUSH(w->leaves, w->leaves_cap, nleave, eid);
-                w->stamp[q] = 0; // invalidate: re-enters must re-INFO
-                vis[i] = vis[--vn];
-                continue;
-            }
-            if (d2 > NEAR * NEAR) // near came from the scan
-                PUSH(w->recs, w->recs_cap, c.nrec, q);
-            i++;
-        }
-#ifdef FAN_INSTR
-        w->t_due += now_ns() - d0;
-#endif
-        s->vis_n[li] = (uint16_t)vn;
+        // Viewer-stagger: far only on full (every 4th per viewer, 5Hz).
+        // Leaves/gone/reuse detected on next full (retain), within 4 ticks.
     }
     uint64_t tv1 = tv0 ? now_ns() : 0;
 
@@ -566,154 +501,80 @@ packed:;
     FLUSH_PLAN();
 #undef FLUSH_PLAN
 #undef SEG_OPEN_EMPTY
-    // 8. emit in BUILD order (reliable, STATE, TICK_END last — the client
-    // closes the tick at TICK_END, so sorting by size would turn records
-    // into misses). GSO pads all-but-last to the max instead. Snapshots
-    // over CHUNK_SEGS datagrams split into several GSO messages (one UDP
-    // message can never exceed 64 KB); chunking is send-side only, seg
-    // indices on the wire stay global.
+    // 8. emit datagrams in BUILD order (reliable, STATE, TICK_END last — the
+    // client closes the tick at TICK_END, so sorting by size would turn
+    // records into misses) into this port's TxBlock; tx.c splits snapshots
+    // over TX_GSO_PARTS datagrams into several GSO messages (one UDP message
+    // can never exceed 64 KB). Chunking is send-side only, seg indices stay global.
     size_t content = 0;
     for (int i = 0; i < nd; i++) content += segs[i].len;
     w->content += content;
-    if (w->arena_n + (size_t)nd * DGRAM_MAX + 64 * 2 > ARENA_SIZE) {
-        for (int p = 0; p < 16; p++)
-            if (w->b[p].n) batch_flush(w, p, fds);
-        w->arena_n = 0;
-    }
-    uint8_t *base = w->arena + w->arena_n;
-    size_t off = 0;
     uint32_t ack = atomic_load_explicit(&sess->recv_next, memory_order_relaxed);
     int port = sess->port;
-    size_t coff[2]; // chunk byte offsets (nd <= 64 -> <= 2 chunks)
-    uint16_t cfirst[2]; // per-chunk GSO segsize
-    uint8_t cns[2]; // per-chunk datagram count
-    int nch = 0;
-    for (int cs = 0; cs < nd; cs += CHUNK_SEGS) {
-        int ce = cs + CHUNK_SEGS < nd ? cs + CHUNK_SEGS : nd;
-        uint16_t first = 0;
-        for (int i = cs; i < ce; i++)
-            if (segs[i].len > first) first = segs[i].len;
-        coff[nch] = off; cfirst[nch] = first; cns[nch] = (uint8_t)(ce - cs);
-        nch++;
-        for (int i = cs; i < ce; i++) {
-            size_t L = (i < ce - 1) ? first : segs[i].len;
-            uint8_t *dst = base + off;
-            size_t p = DATA_HDR;
-            for (uint16_t k = 0; k < segs[i].rn; k++) {
-                wr32le(dst + p, pieces[segs[i].rs + k].seq);
-                wr16le(dst + p + 4, pieces[segs[i].rs + k].len);
-                memcpy(dst + p + 6, pieces[segs[i].rs + k].p, pieces[segs[i].rs + k].len);
-                p += 6 + pieces[segs[i].rs + k].len;
-            }
-            for (uint32_t f = 0; f < segs[i].fn; f++) {
-                uint32_t r0 = (segs[i].fs + f) * STATE_MAX_PER_FRAME;
-                uint32_t left = c.nrec - r0;
-                uint16_t m = (uint16_t)(left > STATE_MAX_PER_FRAME ? STATE_MAX_PER_FRAME : left);
-                wr16le(dst + p, (uint16_t)(1 + 4 + 2 + m * STATE_RECORD));
-                dst[p + 2] = S_STATE;
-                wr32le(dst + p + 3, tick);
-                wr16le(dst + p + 7, m);
-                size_t rp = p + 9;
-                for (uint16_t k = 0; k < m; k++) {
-                    memcpy(dst + rp, &s->hot[w->recs[r0 + k]], STATE_RECORD);
-                    rp += STATE_RECORD;
-                }
-                p = rp;
-            }
-            if (segs[i].te) {
-                wr16le(dst + p, 19);
-                dst[p + 2] = S_TICK_END;
-                wr32le(dst + p + 3, tick);
-                wr32le(dst + p + 7, s->move_seq[v]);
-                wrf32le(dst + p + 11, vx);
-                wrf32le(dst + p + 15, vy);
-                dst[p + 19] = s->flags[v];
-                dst[p + 20] = s->layers[v];
-                p += 21;
-            }
-            if (L > segs[i].len) memset(dst + segs[i].len, 0, L - segs[i].len);
-            data_hdr(dst, sess->id, ack, tick, rel_next_out, (uint8_t)i, (uint8_t)nd);
-            wr16le(dst + 19, segs[i].nrel);
-            off += L;
+    tx_seg_t *tsegs = tx_reserve(port, (int)c.nrec, npiece);
+    uint8_t *base = tsegs[0].bytes;
+    size_t off = 0;
+    for (int i = 0; i < nd; i++) {
+        uint8_t *dst = base + off;
+        tsegs[i].bytes = dst;
+        size_t p = DATA_HDR;
+        for (uint16_t k = 0; k < segs[i].rn; k++) {
+            wr32le(dst + p, pieces[segs[i].rs + k].seq);
+            wr16le(dst + p + 4, pieces[segs[i].rs + k].len);
+            memcpy(dst + p + 6, pieces[segs[i].rs + k].p, pieces[segs[i].rs + k].len);
+            p += 6 + pieces[segs[i].rs + k].len;
         }
-    }
-    w->arena_n += off;
-    for (int c = 0; c < nch; c++) {
-        size_t clen = (c + 1 < nch ? coff[c + 1] : off) - coff[c];
-        if (w->b[port].n == BATCH) batch_flush(w, port, fds);
-        int bi = w->b[port].n++;
-        w->b[port].v[bi].iov_base = base + coff[c];
-        w->b[port].v[bi].iov_len = clen;
-        w->b[port].seg0[bi] = (uint16_t)(cns[c] > 1 ? cfirst[c] : 0);
-        w->b[port].nseg[bi] = cns[c];
-        fan_mmsg *m = &w->b[port].m[bi];
-        memset(m, 0, sizeof *m);
-        m->h.msg_name = &sess->addr;
-        m->h.msg_namelen = sess->alen;
-        m->h.msg_iov = &w->b[port].v[bi];
-        m->h.msg_iovlen = 1;
-#ifdef __linux__
-        if (cns[c] > 1) { // GSO: equal segments of chunk first, last short
-            w->arena_n = (w->arena_n + 7) & ~(size_t)7;
-            uint8_t *cb = w->arena + w->arena_n;
-            w->arena_n += CMSG_SPACE(sizeof(uint16_t));
-            m->h.msg_control = cb;
-            m->h.msg_controllen = CMSG_SPACE(sizeof(uint16_t));
-            struct cmsghdr *ch = CMSG_FIRSTHDR(&m->h);
-            ch->cmsg_level = SOL_UDP;
-            ch->cmsg_type = UDP_SEGMENT;
-            ch->cmsg_len = CMSG_LEN(sizeof(uint16_t));
-            memcpy(CMSG_DATA(ch), &cfirst[c], sizeof cfirst[c]);
+        for (uint32_t f = 0; f < segs[i].fn; f++) {
+            uint32_t r0 = (segs[i].fs + f) * STATE_MAX_PER_FRAME;
+            uint32_t left = c.nrec - r0;
+            uint16_t m = (uint16_t)(left > STATE_MAX_PER_FRAME ? STATE_MAX_PER_FRAME : left);
+            wr16le(dst + p, (uint16_t)(1 + 4 + 2 + m * STATE_RECORD));
+            dst[p + 2] = S_STATE;
+            wr32le(dst + p + 3, tick);
+            wr16le(dst + p + 7, m);
+            size_t rp = p + 9;
+            for (uint16_t k = 0; k < m; k++) {
+                memcpy(dst + rp, &s->hot[w->recs[r0 + k]], STATE_RECORD);
+                rp += STATE_RECORD;
+            }
+            p = rp;
         }
-#endif
+        if (segs[i].te) {
+            wr16le(dst + p, 19);
+            dst[p + 2] = S_TICK_END;
+            wr32le(dst + p + 3, tick);
+            wr32le(dst + p + 7, s->move_seq[v]);
+            wrf32le(dst + p + 11, vx);
+            wrf32le(dst + p + 15, vy);
+            dst[p + 19] = s->flags[v];
+            dst[p + 20] = s->layers[v];
+            p += 21;
+        }
+        data_hdr(dst, sess->id, ack, tick, rel_next_out, (uint8_t)i, (uint8_t)nd);
+        wr16le(dst + 19, segs[i].nrel);
+        tsegs[i].size = segs[i].len;
+        off += segs[i].len;
     }
+    struct sockaddr_in *a4 = (struct sockaddr_in *)&sess->addr;
+    uint64_t peer = ((uint64_t)a4->sin_addr.s_addr << 16) | a4->sin_port;
+    tx_commit(port, peer, tsegs, nd);
     w->bytes += off;
     w->dgrams += (uint64_t)nd;
     w->viewers++;
     if (tv0) { uint64_t tv2 = now_ns(); w->t_scan += tv1 - tv0; w->t_pack += tvA - tv1; w->t_pack2 += tv2 - tvA; }
 }
 
-static void batch_flush(fan_w_t *w, int port, const int *fds) {
-    int n = w->b[port].n;
-    if (!n) return;
-    uint64_t ts0 = stats_on() ? now_ns() : 0;
-    if (ts0) { // burst shape (ENA microburst shaping punishes big calls)
-        size_t cb = 0;
-        for (int i = 0; i < n; i++) cb += w->b[port].v[i].iov_len;
-        w->ncalls++;
-        w->callbytes += cb;
-        if (cb > w->callmax) w->callmax = cb;
-    }
-#ifdef __linux__
-    int rc = sendmmsg(fds[port], (struct mmsghdr *)w->b[port].m, (unsigned)n, 0);
-    w->drops += (uint64_t)(rc < 0 ? n : n - rc); // reliability covers resends
-#else
-    for (int i = 0; i < n; i++) { // no GSO: split into datagrams
-        uint8_t *base = w->b[port].v[i].iov_base;
-        size_t off = w->b[port].v[i].iov_len;
-        int nseg = w->b[port].nseg[i];
-        uint16_t first = w->b[port].seg0[i];
-        struct msghdr h = w->b[port].m[i].h;
-        for (int k = 0; k < nseg; k++) {
-            size_t ln = (k < nseg - 1) ? first : off - (size_t)first * (k);
-            size_t at = (k < nseg - 1) ? (size_t)first * k : off - ln;
-            struct iovec v = {base + at, ln};
-            h.msg_iov = &v;
-            sendmsg(fds[port], &h, 0);
-        }
-    }
-#endif
-    w->b[port].n = 0;
-    if (ts0) w->t_send += now_ns() - ts0;
-}
-
 void fan_shard(fan_w_t *w, sim_t *s, uint32_t tick, int shard, int nshards, const int *fds) {
+    (void)fds; // sends go through TxBlocks (tx_init fds), flushed below
+    // Port sharding: each port is packed by exactly one worker per tick, so a
+    // port's TxBlock needs no locking. Ports are bot-random, so full/partial
+    // phases stay balanced across workers (like contiguous slot ranges did).
     for (uint32_t v = 0; v < s->n; v++) {
-        if ((v % (uint32_t)nshards) != (uint32_t)shard) continue;
         if (!s->alive[v]) continue;
+        session_t *se = s->sess[v];
+        if (!se || (se->port % (uint32_t)nshards) != (uint32_t)shard) continue;
         build_viewer(w, s, (uint16_t)v, tick, fds);
     }
     for (int p = 0; p < 16; p++)
-        if (w->b[p].n) batch_flush(w, p, fds);
-    w->arena_n = 0;
+        if ((p % nshards) == shard) tx_flush_port(p);
 }

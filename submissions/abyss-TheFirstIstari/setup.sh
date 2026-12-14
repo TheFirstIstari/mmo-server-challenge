@@ -28,5 +28,20 @@ fi
 
 IFACE="$(ip -o route show default 2>/dev/null | awk '{print $5; exit}' || true)"
 if [ -n "${IFACE:-}" ] && command -v ethtool >/dev/null 2>&1; then
-  ethtool -G "$IFACE" rx 4096 tx 4096 2>/dev/null || true
+  ethtool -G "$IFACE" rx 4096 tx 1024 2>/dev/null || true # Tx max is 1K; 4096 fails the whole command
+  ethtool -C "$IFACE" adaptive-rx on tx-usecs 128 2>/dev/null || true # batch TX completions; +64us latency
+fi
+# THP compaction stalls show up as 100ms+ tail ticks; arena already opts out via
+# MADV_NOHUGEPAGE, this covers glibc/kernel/ENA mappings too.
+echo never > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
+echo never > /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null || true
+# XPS + IRQ affinity: pin each ENA TX queue and its completion IRQ to one vCPU
+# so alloc (sendmmsg) and free (NAPI) happen on the same core. Best-effort.
+if [ -n "${IFACE:-}" ]; then
+  i=0; ncpu=$(nproc 2>/dev/null || echo 8)
+  for q in /sys/class/net/"$IFACE"/queues/tx-*; do
+    [ -d "$q" ] || continue
+    printf '%x' $((1 << (i % ncpu))) > "$q/xps_cpus" 2>/dev/null || true
+    i=$((i + 1))
+  done
 fi

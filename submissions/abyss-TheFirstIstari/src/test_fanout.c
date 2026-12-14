@@ -1,5 +1,6 @@
 // Fan-out tests over loopback UDP: visibility, INFO/LEAVE, stagger, packing.
 #include "fanout.h"
+#include "tx.h"
 #include "util.h"
 #include <fcntl.h>
 #include <stdio.h>
@@ -203,10 +204,11 @@ int main(void) {
     s.xs[C] = 5100; s.ys[C] = 5100;   // far (d=141)
 
     fan_init();
+    tx_init(fds); // sync fallback (<512 online): sends inline for drain_cli
     fan_w_t *w = fan_w_new();
     snap_t snap;
     int infoed[8] = {0}; // ids A has INFO for (INFO-before-first-position)
-    // ticks 0..9: near every tick, far on stagger ((t+3)%4==0)
+    // ticks 0..9: near every tick, far on viewer's full ((t+1)%4==0)
     for (uint32_t t = 0; t < 10; t++) {
         if (t == 5) { // 3 KB reliable storm -> multi-datagram snapshot
             buf_t f; buf_init(&f);
@@ -224,9 +226,9 @@ int main(void) {
         drain_cli(ca_sock, &snap, t, 5000, 5000);
         CHECK(snap.has_te && snap.te_ok, "A tick_end t=%u", t);
         CHECK(has_rec(&snap, 2), "A sees B t=%u", t);
-        // C enters on A's first full (t=3), then target turns (5,9);
-        // t=7 is full but C is far and not due.
-        int want_c = (t == 3 || t == 5 || t == 9);
+        // C enters on A's first full (t=3), then viewer's fulls (7);
+        // target turns (5,9) no longer send far (viewer-stagger).
+        int want_c = (t == 3 || t == 7);
         CHECK(has_rec(&snap, 3) == want_c, "A sees C t=%u", t);
         if (t == 0) CHECK(has_id(snap.infos, snap.ninfo, 2), "INFO B t0 (near immediate)");
         if (t == 3) CHECK(has_id(snap.infos, snap.ninfo, 3), "INFO C t3 (far on full)");

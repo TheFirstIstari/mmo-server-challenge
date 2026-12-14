@@ -14,7 +14,7 @@ all: bin/abyss-server
 bin/abyss-server: $(SRC) | bin
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
 
-LIB = src/proto.c src/util.c src/udp.c src/sim.c src/fanout.c src/game.c
+LIB = src/proto.c src/util.c src/udp.c src/sim.c src/fanout.c src/game.c src/terrain.c src/tx.c
 
 build/test_%: src/test_%.c $(LIB) | build
 	$(CC) $(CSTD) -g -O1 -Wall -Wextra -Werror -o $@ $^ $(LDFLAGS)

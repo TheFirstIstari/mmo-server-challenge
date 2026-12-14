@@ -23,7 +23,7 @@ typedef struct {
     uint32_t *ids;
     float *xs, *ys, *dxs, *dys;
     uint32_t *move_seq;
-    uint8_t *flags, *layers;
+    uint8_t *flags, *layers, *unlocked; // unlocked: layer bitmask (starts at free)
     int32_t *use_last;   // tick of last accepted USE
     uint64_t *use_total; // USE-only ledger
     char *names;         // 17 bytes each

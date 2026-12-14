@@ -2,6 +2,8 @@
 #include "net.h"
 #include "fanout.h"
 #include "game.h"
+#include "terrain.h"
+#include "tx.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -157,8 +159,16 @@ static void apply_ev(net_t *n, ev_t *e, uint32_t tick) {
             } else
                 s_reject(&sess->stage, C_USE, R_TOO_SOON);
         } else if (m->op == C_LAYER) {
-            if (m->layer != s->layers[slot]) // open map: only layer 0
-                s_reject(&sess->stage, C_LAYER, R_LAYER);
+            if (m->layer == s->layers[slot]) break; // same layer: harmless no-op
+            if (m->layer >= 4) { s_reject(&sess->stage, C_LAYER, R_LAYER); break; }
+            uint8_t bit = (uint8_t)(1u << m->layer);
+            if (!(terrain_cell_f32(s->xs[slot], s->ys[slot]) & bit)) {
+                s_reject(&sess->stage, C_LAYER, R_LAYER); // 16: map checked first
+            } else if (!(s->unlocked[slot] & bit)) {
+                s_reject(&sess->stage, C_LAYER, R_LAYER_LOCKED); // 17: locked
+            } else {
+                s->layers[slot] = m->layer; // applied before this tick's movement
+            }
         }
         break;
     }
@@ -199,10 +209,8 @@ static void on_sig(int sig) {
 }
 
 static int mk_sock(int port) {
-    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) die("socket: %s\n", strerror(errno));
-    int off = 0;
-    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off); // dual-stack
     int sz = 32 << 20;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
     sz = 16 << 20;
@@ -212,10 +220,10 @@ static int mk_sock(int port) {
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    struct sockaddr_in6 a;
+    struct sockaddr_in a;
     memset(&a, 0, sizeof a);
-    a.sin6_family = AF_INET6;
-    a.sin6_port = htons((uint16_t)port);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr *)&a, sizeof a)) die("bind %d: %s\n", port, strerror(errno));
     return fd;
 }
@@ -227,6 +235,7 @@ int net_run(cfg_t *cfg) {
     n.stats = cfg->stats;
     static sim_t sim;
     n.sim = &sim;
+    terrain_load(); // ./terrain.txt if present, else open map
     sim_init(&sim, cfg->seed, cfg->rng_seed);
     game_init();
     fan_init();
@@ -238,6 +247,7 @@ int net_run(cfg_t *cfg) {
     n.fanw = malloc((size_t)n.n_fan * sizeof *n.fanw);
     if (!n.fds || !n.urx || !n.rings || !n.rx_tick || !n.fanw) die("net oom\n");
     for (int i = 0; i < NPORTS; i++) n.fds[i] = mk_sock(cfg->port_base + i);
+    tx_init(n.fds);
     uint64_t boot = now_ns();
     for (int i = 0; i < n.n_rx; i++) {
         if (ring_init(&n.rings[i], 16)) die("ring oom\n");
@@ -276,8 +286,8 @@ int net_run(cfg_t *cfg) {
     uint32_t tick = 0;
     uint64_t last_hk = (uint64_t)-1, last_stat = boot;
     uint32_t last_ptick = 0;
-    uint64_t last_psc = 0, last_ppk = 0, last_ppk2 = 0, last_psd = 0, last_grw = 0, last_blobm = 0;
-    uint64_t last_ncl = 0, last_cby = 0;
+    uint64_t last_psc = 0, last_ppk = 0, last_ppk2 = 0, last_grw = 0, last_blobm = 0;
+    uint64_t last_txt = 0, last_txc = 0, last_txb = 0;
     uint64_t md = 0, ms = 0, mf = 0; // per-tick maxima this second
     uint64_t ad = 0, as = 0, af = 0; // per-tick sums this second
     uint64_t mwake = 0, nlate = 0; // max wake lateness, ticks >10ms late
@@ -319,6 +329,7 @@ int net_run(cfg_t *cfg) {
         for (int i = 0; i < n.n_rx; i++)
             atomic_store(&n.rx_tick[i], tick);
         atomic_store(&g_tick, tick);
+        tx_tick_begin((int)fan_count());
         pthread_barrier_wait(&n.bar); // B1: fan-out runs
         pthread_barrier_wait(&n.bar); // B2: fan-out done
         uint64_t t3 = now_ns();
@@ -328,22 +339,17 @@ int net_run(cfg_t *cfg) {
         ad += t1 - t0; as += t2 - t1; af += t3 - t2;
         if (n.stats && t3 - last_stat >= 1000000000ULL) {
             last_stat = t3; // KEEP! lost twice to block edits (spam + useless max)
-            uint64_t txb = 0, txd = 0, txdrop = 0, psc = 0, ppk = 0, ppk2 = 0, psd = 0, ctx = 0, grw = 0;
-            uint64_t rbig = 0, rmax = 0, ncl = 0, cby = 0, cmx = 0;
+            uint64_t txb = 0, txd = 0, psc = 0, ppk = 0, ppk2 = 0, ctx = 0, grw = 0;
+            uint64_t rbig = 0, rmax = 0;
 #ifdef FAN_INSTR
             fan_instr_t fi = {0};
 #endif
             for (int i = 0; i < n.n_fan; i++) {
                 txb += fan_w_bytes(n.fanw[i]);
                 txd += fan_w_dgrams(n.fanw[i]);
-                txdrop += fan_w_drops(n.fanw[i]);
-                ncl += fan_w_ncalls(n.fanw[i]);
-                cby += fan_w_callbytes(n.fanw[i]);
-                if (fan_w_callmax(n.fanw[i]) > cmx) cmx = fan_w_callmax(n.fanw[i]);
                 psc += fan_w_tscan(n.fanw[i]);
                 ppk += fan_w_tpack(n.fanw[i]);
                 ppk2 += fan_w_tpack2(n.fanw[i]);
-                psd += fan_w_tsend(n.fanw[i]);
                 ctx += fan_w_content(n.fanw[i]);
                 grw += fan_w_grows(n.fanw[i]);
                 rbig += fan_w_relbig(n.fanw[i]);
@@ -356,22 +362,25 @@ int net_run(cfg_t *cfg) {
             }
             double nt = (double)(tick - last_ptick ? tick - last_ptick : 1);
             uint64_t blobm = udp_stat_blobm();
+            uint64_t txc, txdr, txq, txt, txb2, txm;
+            tx_stats(&txc, &txdr, &txq, &txt, &txb2, &txm);
+            int nsend = tx_nsenders();
             fprintf(stderr,
-                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms max=%.0f/%.0f/%.0f wake=%.0fms/%llu scan=%.1f pack=%.1f+%.1f send=%.1f tx=%lluMB/%lludg drop=%llu waste=%.0f%% grows=%llu blobm=%llu relbig=%llu relmax=%lluKB sndn=%llu sndavg=%lluKB sndmax=%lluKB\n",
+                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms max=%.0f/%.0f/%.0f wake=%.0fms/%llu scan=%.1f pack=%.1f+%.1f send=%.1f tx=%lluMB/%lludg drop=%llu waste=%.0f%% grows=%llu blobm=%llu relbig=%llu relmax=%lluKB sndn=%llu sndavg=%lluKB sndmax=%lluKB txq=%llu\n",
                     tick, fan_count(), ad / 1e6 / nt, as / 1e6 / nt, af / 1e6 / nt,
                     md / 1e6, ms / 1e6, mf / 1e6, mwake / 1e6, (unsigned long long)nlate,
                     (psc - last_psc) / 1e6 / nt / n.n_fan, (ppk - last_ppk) / 1e6 / nt / n.n_fan,
                     (ppk2 - last_ppk2) / 1e6 / nt / n.n_fan,
-                    (psd - last_psd) / 1e6 / nt / n.n_fan,
+                    nsend ? (txt - last_txt) / 1e6 / nt / nsend : 0.0,
                     (unsigned long long)txb >> 20, (unsigned long long)txd,
-                    (unsigned long long)txdrop,
+                    (unsigned long long)txdr,
                     txb ? 100.0 * (1.0 - (double)ctx / txb) : 0.0,
                     (unsigned long long)(grw - last_grw) / (unsigned long long)nt,
                     (unsigned long long)(blobm - last_blobm) / (unsigned long long)nt,
                     (unsigned long long)rbig, (unsigned long long)rmax >> 10,
-                    (unsigned long long)((ncl - last_ncl) / (unsigned long long)nt),
-                    ncl > last_ncl ? (unsigned long long)((cby - last_cby) / (ncl - last_ncl)) >> 10 : 0,
-                    (unsigned long long)cmx >> 10);
+                    (unsigned long long)((txc - last_txc) / (unsigned long long)nt),
+                    txc > last_txc ? (unsigned long long)((txb2 - last_txb) / (txc - last_txc)) >> 10 : 0,
+                    (unsigned long long)txm >> 10, (unsigned long long)txq);
 #ifdef FAN_INSTR
             fprintf(stderr,
                     "  instr filt=%.1fms emit=%.1fms due=%.1fms ret=%.1fms cand=%.1fM duescan=%.1fM duehit=%.1fM\n",
@@ -383,9 +392,9 @@ int net_run(cfg_t *cfg) {
                     fi.dscan / 1e6 / (double)(tick ? tick : 1) / n.n_fan,
                     fi.dhit / 1e6 / (double)(tick ? tick : 1) / n.n_fan);
 #endif
-            last_ptick = tick; last_psc = psc; last_ppk = ppk; last_psd = psd;
+            last_ptick = tick; last_psc = psc; last_ppk = ppk;
             last_grw = grw; last_blobm = blobm; last_ppk2 = ppk2;
-            last_ncl = ncl; last_cby = cby;
+            last_txt = txt; last_txc = txc; last_txb = txb2;
             md = ms = mf = ad = as = af = 0;
             mwake = 0; nlate = 0;
         }
