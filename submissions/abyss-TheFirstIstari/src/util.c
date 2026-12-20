@@ -36,3 +36,62 @@ uint32_t xxh32(const void *data, size_t len, uint32_t seed) {
     h ^= h >> 15; h *= P2; h ^= h >> 13; h *= P3; h ^= h >> 16;
     return h;
 }
+
+// ---- topology / pinning ----
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+static int read_int_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int v = -1;
+    if (fscanf(f, "%d", &v) != 1) v = -1;
+    fclose(f);
+    return v;
+}
+int cpu_order(int *out, int max) {
+    // Ordered allowed CPUs (primaries first), computed ONCE from the first
+    // caller's affinity mask and cached: threads spawned after the tick
+    // thread pins itself inherit a single-CPU mask, and an uncached
+    // sched_getaffinity there would collapse the order to that one CPU
+    // (and a sysfs-only enumeration would escape a taskset constraint).
+    static int cached[256];
+    static int cn = -1;
+    if (cn < 0) {
+        cpu_set_t set;
+        cn = 0;
+        if (sched_getaffinity(0, sizeof set, &set) == 0) {
+            int cpus[256], cores[256], n = 0;
+            for (int c = 0; c < CPU_SETSIZE && n < 256; c++) {
+                if (!CPU_ISSET(c, &set)) continue;
+                char path[128];
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/core_id", c);
+                int core = read_int_file(path);
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", c);
+                int pkg = read_int_file(path);
+                if (pkg < 0) pkg = 0;
+                cpus[n] = c;
+                cores[n] = core < 0 ? c : core + pkg * 4096;
+                n++;
+            }
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i < n; i++) {
+                    int seen = 0;
+                    for (int j = 0; j < i; j++)
+                        if (cores[j] == cores[i]) seen = 1;
+                    if ((pass == 0) != seen) cached[cn++] = cpus[i];
+                }
+            }
+        }
+    }
+    int m = cn < max ? cn : max;
+    for (int i = 0; i < m; i++) out[i] = cached[i];
+    return m;
+}
+void pin_self(int cpu) {
+    if (cpu < 0) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+}

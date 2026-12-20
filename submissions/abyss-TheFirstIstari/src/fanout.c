@@ -11,19 +11,24 @@
 #define CELL 25.0f
 #define NCELL (GRID * GRID)
 #define AOI 150.0f
-#define KEEP 155.0f
+#define KEEP 150.0f // enter = leave (Snow-style; no 155 hysteresis band)
 #define NEAR 50.0f
 #define REL_SNAP_CAP (64 << 10)
 #define ENTER_CAP 64 // max INFO/enters per viewer per full (storms defer)
 #define DGRAM_SLOTS 64
 
-static uint32_t g_start[NCELL + 1];
-static uint32_t g_cur[NCELL + 1];
+static uint32_t g_start[NCELL * 4 + 1]; // buckets: (cell*4 + id_phase)
+static uint32_t g_cur[NCELL * 4 + 1];
 static uint16_t *g_items;
 static float *g_x, *g_y;
 static uint32_t *g_id;
 static uint8_t *g_fl;
 static uint32_t g_n;
+static uint8_t *g_rec; // 13-byte STATE records in grid order (prev4 emit spans)
+static float *g_h4x, *g_h4y; // tick-4 positions in grid order (streaming tau tests)
+static uint32_t *g_h4id;
+static uint16_t g_died_slots[MAX_PLAYERS]; // slots that died within the last 4 ticks
+static uint32_t g_died_n;
 
 static inline int cell_of(float v) {
     int c = (int)(v / CELL);
@@ -37,31 +42,51 @@ void fan_init(void) {
     g_y = malloc(MAX_PLAYERS * sizeof *g_y);
     g_id = malloc(MAX_PLAYERS * sizeof *g_id);
     g_fl = malloc(MAX_PLAYERS * sizeof *g_fl);
+    g_rec = malloc((size_t)MAX_PLAYERS * 13);
+    g_h4x = malloc(MAX_PLAYERS * sizeof *g_h4x);
+    g_h4y = malloc(MAX_PLAYERS * sizeof *g_h4y);
+    g_h4id = malloc(MAX_PLAYERS * sizeof *g_h4id);
+    if (!g_h4x || !g_h4y || !g_h4id) die("fan h4 oom\n");
+    if (!g_rec) die("fan rec oom\n");
     if (!g_items || !g_x || !g_y || !g_id || !g_fl) die("fan grid oom\n");
 }
-void fan_build(sim_t *s) {
+void fan_build(sim_t *s, uint32_t tick) {
     sim_refresh_hot(s); // tick-fresh positions/flags for STATE + grid
+    sim_refresh_hist(s, tick); // prev4 history ring for stateless visibility
     memset(g_start, 0, sizeof g_start);
     for (uint32_t i = 0; i < s->n; i++) {
         if (!s->alive[i]) continue;
-        g_start[cell_of(s->ys[i]) * GRID + cell_of(s->xs[i])]++;
+        g_start[(cell_of(s->ys[i]) * GRID + cell_of(s->xs[i])) * 4 + (s->ids[i] & 3)]++;
     }
     uint32_t sum = 0;
-    for (uint32_t c = 0; c < NCELL; c++) {
+    for (uint32_t c = 0; c < NCELL * 4; c++) {
         uint32_t t = g_start[c];
         g_start[c] = sum;
         sum += t;
     }
-    g_start[NCELL] = sum;
+    g_start[NCELL * 4] = sum;
     memcpy(g_cur, g_start, sizeof g_start);
     for (uint32_t i = 0; i < s->n; i++) {
         if (!s->alive[i]) continue;
-        uint32_t j = g_cur[cell_of(s->ys[i]) * GRID + cell_of(s->xs[i])]++;
+        uint32_t j = g_cur[(cell_of(s->ys[i]) * GRID + cell_of(s->xs[i])) * 4 + (s->ids[i] & 3)]++;
         g_items[j] = (uint16_t)i;
         g_x[j] = s->xs[i]; g_y[j] = s->ys[i];
         g_id[j] = s->ids[i]; g_fl[j] = s->flags[i];
+        memcpy(g_rec + (size_t)j * 13, &s->hot[i], 13); // grid-order record table
+        if (tick >= 4) { // tick-4 snapshot in grid order for streaming tau tests
+            const histent_t *he = &s->hist[(size_t)((tick - 4) % 5) * MAX_PLAYERS + i];
+            if (he->id == s->ids[i]) {
+                g_h4x[j] = he->x; g_h4y[j] = he->y; g_h4id[j] = he->id;
+            } else g_h4id[j] = 0;
+        } else g_h4id[j] = 0;
     }
     g_n = sum;
+    g_died_n = 0;
+    for (uint32_t i = 0; i < s->n && g_died_n < MAX_PLAYERS; i++) {
+        uint32_t dt = s->died_tick[i];
+        if (dt != 0xFFFFFFFFu && dt <= tick && tick - dt < 4)
+            g_died_slots[g_died_n++] = (uint16_t)i;
+    }
 }
 uint32_t fan_count(void) { return g_n; }
 
@@ -162,6 +187,11 @@ typedef struct {
     uint64_t was, kept; // full turns: set mark / keep mark (id in low 32)
     int full; // 1 = recompute (KEEP radius, was/kept + enters), 0 = near records
     int skip; // 1 = no joins in 4+ ticks: every found q is already in vis
+    int prev4; // 1 = stateless prev4 visibility (no stamps/vis lists)
+    int p4far; // prev4: 0 = near pass, 1 = due-far/leave pass
+    float scan_r; // prev4 scan radius override (0 = legacy full/near radii)
+    uint32_t nleave; // prev4 LEAVE count (stamp path uses a local instead)
+    uint32_t ninfo_far; // prev4 far INFOs this tick (ENTER_CAP budget, excl. near)
 } scan_ctx_t;
 // Vector distance filter: candidate indices with d2 <= lim2. AVX-512
 // (16-wide compare + compressstore), AVX2 (8-wide + bit drain), or scalar.
@@ -235,11 +265,11 @@ static inline void scan_emit_full(scan_ctx_t *c, uint32_t k) {
     uint32_t id = g_id[k];
     if (w->stamp[q] == (c->was | id)) {
         w->stamp[q] = c->kept | id;
-        PUSH(w->recs, w->recs_cap, c->nrec, q); // viewer-stagger: full sends all
+        PUSH(w->recs, w->recs_cap, c->nrec, (uint16_t)k); // grid index (emit spans g_rec)
     } else {
         float dx = g_x[k] - c->vx, dy = g_y[k] - c->vy;
         if (dx * dx + dy * dy > AOI * AOI) return;
-        PUSH(w->recs, w->recs_cap, c->nrec, q);
+        PUSH(w->recs, w->recs_cap, c->nrec, (uint16_t)k);
         // Cap enters per full: storm overflow defers (records still flow;
         // the next full re-detects). Flattens INFO storms ~4x; far records
         // for deferred players still arrive every full (the 5 Hz floor).
@@ -261,12 +291,12 @@ static inline void scan_emit_near(scan_ctx_t *c, uint32_t k) {
     uint32_t id = g_id[k];
     if (w->stamp[q] != (c->kept | id)) {
         w->stamp[q] = c->kept | id;
-        PUSH(w->recs, w->recs_cap, c->nrec, q);
+        PUSH(w->recs, w->recs_cap, c->nrec, (uint16_t)k);
         PUSH(w->infos, w->infos_cap, c->ninfo, q);
         vis_add(c->w, c->s, c->v, q);
         return;
     }
-    PUSH(c->w->recs, c->w->recs_cap, c->nrec, q);
+    PUSH(c->w->recs, c->w->recs_cap, c->nrec, (uint16_t)k);
 }
 // Skip mode: no prestamp, no membership test, no enters. Sound because with
 // no joins in 4+ ticks every viewer full'd after every occupant's join, and
@@ -276,20 +306,158 @@ static inline void scan_emit_near(scan_ctx_t *c, uint32_t k) {
 static inline void scan_emit_skip(scan_ctx_t *c, uint32_t k) {
     uint16_t q = g_items[k];
     if (q == c->v) return;
-    PUSH(c->w->recs, c->w->recs_cap, c->nrec, q);
+    PUSH(c->w->recs, c->w->recs_cap, c->nrec, (uint16_t)k);
+}
+
+// ---- Stateless prev4 visibility (Snow-style): no per-viewer state. ----
+// Membership just before tick t is derived from the 5-tick history ring:
+// established iff within VIEW at the target's last due tick tau <= hi, or
+// within NEAR at any tick in (tau, hi], counting only ticks since the viewer
+// joined and while the target occupant (unique id) was alive. hi = t-1 for
+// live targets, died_tick-1 for departed ones.
+#define VIEW2F 22500.002f // nextafter(150^2): matches the bots' sqrt<=150 boundary
+#define NEAR2F 2500.0f
+static int vis_prev4_mode(void) {
+    // Default: stamp visibility (fastest measured on this hardware in both
+    // local holds and the official 19k bench). Stateless prev4 is retained
+    // behind VIS=prev4 (conformant; ~1.5x fan cost locally, see README).
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("VIS");
+        m = (e && !strcmp(e, "prev4")) ? 1 : 0;
+    }
+    return m;
+}
+static inline int was_at(sim_t *s, uint16_t v, uint16_t q, uint32_t qid,
+                         uint32_t vid, int64_t u, float lim) {
+    const histent_t *hv = &s->hist[(size_t)(u % 5) * MAX_PLAYERS + v];
+    const histent_t *hq = &s->hist[(size_t)(u % 5) * MAX_PLAYERS + q];
+    if (hv->id != vid || hq->id != qid) return 0;
+    float dx = hq->x - hv->x, dy = hq->y - hv->y;
+    return dx * dx + dy * dy <= lim;
+}
+static int pair_was(sim_t *s, uint16_t v, uint16_t q, uint32_t qid,
+                    uint32_t t, int64_t hi) {
+    if (hi < 0) return 0;
+    int64_t lo = (int64_t)s->joined[v];
+    if (lo < (int64_t)t - 4) lo = (int64_t)t - 4;
+    int ph = (int)((4 - (qid & 3)) & 3); // due ticks: u%4 == ph
+    int64_t tau = hi - (((hi - ph) % 4) + 4) % 4;
+    uint32_t vid = s->ids[v];
+    // Established pairs almost always match at tau (view) or hi (near):
+    // test those first, then the middle ticks.
+    if (tau >= lo && was_at(s, v, q, qid, vid, tau, VIEW2F)) return 1;
+    if (hi != tau && hi >= lo && was_at(s, v, q, qid, vid, hi, NEAR2F)) return 1;
+    int64_t u0 = tau + 1 > lo ? tau + 1 : lo;
+    for (int64_t u = u0; u < hi; u++)
+        if (was_at(s, v, q, qid, vid, u, NEAR2F)) return 1;
+    return 0;
+}
+// Fast established test: tick-4 streaming snapshot (grid order). For due
+// targets tau == t-4 exactly; for near targets physics bounds d(t-4) <= 90
+// whenever both occupants existed then. Falls back to pair_was otherwise.
+static inline int pair_was_fast(scan_ctx_t *c, uint32_t k, uint16_t q, uint32_t qid) {
+    sim_t *s = c->s;
+    uint32_t t = c->tick;
+    if (t >= 4) {
+        const histent_t *hv = &s->hist[(size_t)((t - 4) % 5) * MAX_PLAYERS + c->v];
+        if (hv->id == s->ids[c->v] && g_h4id[k] == qid) {
+            float dx = g_h4x[k] - hv->x, dy = g_h4y[k] - hv->y;
+            if (dx * dx + dy * dy <= VIEW2F) return 1;
+        }
+    }
+    return pair_was(s, c->v, q, qid, t, (int64_t)t - 1);
+}
+// Near pass (d2 <= 50 guaranteed by filter/whole-cell): record every tick,
+// INFO first iff not established.
+static inline void scan_emit_p4_near(scan_ctx_t *c, uint32_t k) {
+    uint16_t q = g_items[k];
+    if (q == c->v) return;
+    if (!pair_was_fast(c, k, q, g_id[k])) {
+        if (c->ninfo < 512)
+            PUSH(c->w->infos, c->w->infos_cap, c->ninfo, q);
+    }
+    PUSH(c->w->recs, c->w->recs_cap, c->nrec, (uint16_t)k); // grid index (prev4 emit spans g_rec)
+}
+// Due-far/leave pass (radius 190 scan): only targets due this tick
+// ((tick+id)%4==0) act — record if in view, LEAVE if established but out.
+static inline void scan_emit_p4_far(scan_ctx_t *c, uint32_t k) {
+    uint16_t q = g_items[k];
+    if (q == c->v) return;
+    uint32_t qid = g_id[k];
+    if (((c->tick + qid) & 3) != 0) return;
+    float dx = g_x[k] - c->vx, dy = g_y[k] - c->vy;
+    float d2 = dx * dx + dy * dy;
+    if (d2 <= NEAR2F) return; // near pass owns it
+    int was = pair_was_fast(c, k, q, qid);
+    if (d2 <= VIEW2F) {
+        if (!was && c->ninfo_far >= ENTER_CAP) return; // defer record+INFO to next due tick
+        if (!was) { PUSH(c->w->infos, c->w->infos_cap, c->ninfo, q); c->ninfo_far++; }
+        PUSH(c->w->recs, c->w->recs_cap, c->nrec, (uint16_t)k); // grid index
+    } else if (was) {
+        PUSH(c->w->leaves, c->w->leaves_cap, c->nleave, qid);
+    }
+}
+
+// Emit one grid-index range for a scan: filtered (d2 test) or whole-cell
+// (every member is provably inside the circle, so no distance test).
+static inline void scan_range(scan_ctx_t *c, uint32_t b, uint32_t e, int filtered,
+                              float vx, float vy, float lim2) {
+    const float *px = g_x, *py = g_y;
+    if (!filtered) {
+        for (uint32_t k = b; k < e; k++) {
+            if (k + 8 < e) {
+                uint16_t qs = g_items[k + 8];
+                __builtin_prefetch(&c->w->stamp[qs], 1, 0);
+            }
+            if (c->prev4) {
+                if (c->p4far) scan_emit_p4_far(c, k);
+                else scan_emit_p4_near(c, k);
+            } else if (c->full) scan_emit_full(c, k);
+            else if (c->skip) scan_emit_skip(c, k);
+            else scan_emit_near(c, k);
+        }
+        return;
+    }
+    uint32_t cand[1024];
+    for (uint32_t s = b; s < e; s += 1024) {
+        uint32_t m = s + 1024 < e ? s + 1024 : e;
+#ifdef FAN_INSTR
+        uint64_t f0 = now_ns();
+#endif
+        uint32_t n = scan_filter(px, py, s, m, vx, vy, lim2, cand);
+#ifdef FAN_INSTR
+        uint64_t f1 = now_ns();
+        c->w->t_filt += f1 - f0; c->w->n_cand += n;
+#endif
+        for (uint32_t k = 0; k < n; k++) {
+            if (k + 8 < n) {
+                uint16_t qs = g_items[cand[k + 8]];
+                __builtin_prefetch(&c->w->stamp[qs], 1, 0);
+            }
+            if (c->prev4) {
+                if (c->p4far) scan_emit_p4_far(c, cand[k]);
+                else scan_emit_p4_near(c, cand[k]);
+            } else if (c->full) scan_emit_full(c, cand[k]);
+            else if (c->skip) scan_emit_skip(c, cand[k]);
+            else scan_emit_near(c, cand[k]);
+        }
+#ifdef FAN_INSTR
+        c->w->t_emit += now_ns() - f1;
+#endif
+    }
 }
 
 // Two passes per row-span (cells in a row are contiguous in the grid):
-// 1. streaming d2 filter (autovectorized) 2. scalar stamp/enter on survivors.
+// cells fully inside the circle are taken whole; rim cells go through the
+// streaming d2 filter, then scalar stamp/enter on survivors.
 static void scan_circle(scan_ctx_t *c) {
-    float R = c->full ? KEEP : NEAR;
+    float R = c->scan_r > 0 ? c->scan_r : (c->full ? KEEP : NEAR);
     int cy0 = (int)((c->vy - R) / CELL), cy1 = (int)((c->vy + R) / CELL);
     if (cy0 < 0) cy0 = 0;
     if (cy1 > GRID - 1) cy1 = GRID - 1;
     float lim2 = R * R, R2 = R * R;
     float vx = c->vx, vy = c->vy;
-    const float *px = g_x, *py = g_y;
-    uint32_t cand[1024];
     for (int cy = cy0; cy <= cy1; cy++) {
         float ry0 = cy * CELL, ry1 = ry0 + CELL;
         float dy = vy < ry0 ? ry0 - vy : vy > ry1 ? vy - ry1 : 0;
@@ -298,26 +466,57 @@ static void scan_circle(scan_ctx_t *c) {
         int cx0 = (int)((vx - dx) / CELL), cx1 = (int)((vx + dx) / CELL);
         if (cx0 < 0) cx0 = 0;
         if (cx1 > GRID - 1) cx1 = GRID - 1;
-        uint32_t b = g_start[cy * GRID + cx0], e = g_start[cy * GRID + cx1 + 1];
-        for (uint32_t s = b; s < e; s += 1024) {
-            uint32_t m = s + 1024 < e ? s + 1024 : e;
-#ifdef FAN_INSTR
-            uint64_t f0 = now_ns();
-#endif
-            uint32_t n = scan_filter(px, py, s, m, vx, vy, lim2, cand);
-#ifdef FAN_INSTR
-            uint64_t f1 = now_ns();
-            c->w->t_filt += f1 - f0; c->w->n_cand += n;
-#endif
-            if (c->full)
-                for (uint32_t k = 0; k < n; k++) scan_emit_full(c, cand[k]);
-            else if (c->skip)
-                for (uint32_t k = 0; k < n; k++) scan_emit_skip(c, cand[k]);
-            else
-                for (uint32_t k = 0; k < n; k++) scan_emit_near(c, cand[k]);
-#ifdef FAN_INSTR
-            c->w->t_emit += now_ns() - f1;
-#endif
+        // Fully-inside columns: farthest row edge dy_far leaves dxlim of
+        // slack; a cell is whole when its x-interval fits in [vx-dxlim, vx+dxlim].
+        float dy_far = vy - ry0 > ry1 - vy ? vy - ry0 : ry1 - vy;
+        int in0 = cx1 + 1, in1 = cx0 - 1; // empty by default
+        if (dy_far < R) {
+            float dxlim = sqrtf(R2 - dy_far * dy_far);
+            float xlo = vx - dxlim, xhi = vx + dxlim;
+            in0 = (int)(xlo / CELL);
+            while (in0 > 0 && (in0 - 1) * CELL >= xlo) in0--; // widen down to first fully-in
+            while (in0 < GRID && in0 * CELL < xlo) in0++;
+            in1 = (int)(xhi / CELL);
+            while (in1 < GRID - 1 && (in1 + 1) * CELL <= xhi) in1++;
+            while (in1 >= 0 && (in1 + 1) * CELL > xhi) in1--;
+            if (in0 < cx0) in0 = cx0;
+            if (in1 > cx1) in1 = cx1;
+        }
+        uint32_t rowbase = (uint32_t)cy * GRID * 4;
+        if (in0 <= in1) {
+            scan_range(c, g_start[rowbase + cx0 * 4], g_start[rowbase + in0 * 4], 1, vx, vy, lim2);
+            scan_range(c, g_start[rowbase + in0 * 4], g_start[rowbase + in1 * 4 + 4], 0, vx, vy, lim2);
+            scan_range(c, g_start[rowbase + in1 * 4 + 4], g_start[rowbase + cx1 * 4 + 4], 1, vx, vy, lim2);
+        } else {
+            scan_range(c, g_start[rowbase + cx0 * 4], g_start[rowbase + cx1 * 4 + 4], 1, vx, vy, lim2);
+        }
+    }
+}
+// Prev4 far/leave pass: only the due phase's buckets (radius 190 covers the
+// leave band; emit classifies near/far/out per due target).
+static void scan_circle_phase(scan_ctx_t *c) {
+    const float R = 190.0f, R2 = R * R, lim2 = R * R;
+    int ph = (int)((4 - (c->tick & 3)) & 3); // bucket phase due this tick
+    int cy0 = (int)((c->vy - R) / CELL), cy1 = (int)((c->vy + R) / CELL);
+    if (cy0 < 0) cy0 = 0;
+    if (cy1 > GRID - 1) cy1 = GRID - 1;
+    float vx = c->vx, vy = c->vy;
+    for (int cy = cy0; cy <= cy1; cy++) {
+        float ry0 = cy * CELL, ry1 = ry0 + CELL;
+        float dy = vy < ry0 ? ry0 - vy : vy > ry1 ? vy - ry1 : 0;
+        if (dy > R) continue;
+        float dx = sqrtf(R2 - dy * dy);
+        int cx0 = (int)((vx - dx) / CELL), cx1 = (int)((vx + dx) / CELL);
+        if (cx0 < 0) cx0 = 0;
+        if (cx1 > GRID - 1) cx1 = GRID - 1;
+        float dy_far = vy - ry0 > ry1 - vy ? vy - ry0 : ry1 - vy;
+        float dxlim = dy_far < R ? sqrtf(R2 - dy_far * dy_far) : -1.0f;
+        for (int cx = cx0; cx <= cx1; cx++) {
+            uint32_t b = g_start[((uint32_t)cy * GRID + cx) * 4 + ph];
+            uint32_t e = g_start[((uint32_t)cy * GRID + cx) * 4 + ph + 1];
+            if (b == e) continue;
+            int whole = dxlim >= 0 && cx * CELL >= vx - dxlim && (cx + 1) * CELL <= vx + dxlim;
+            scan_range(c, b, e, !whole, vx, vy, lim2);
         }
     }
 }
@@ -337,9 +536,32 @@ static void build_viewer(fan_w_t *w, sim_t *s, uint16_t v, uint32_t tick, const 
     }
     float vx = s->xs[v], vy = s->ys[v];
     int is_full = ((tick + s->ids[v]) & 3) == 0;
-    scan_ctx_t c = {w, s, v, vx, vy, tick, 0, 0, 0, 0, is_full, 0};
+    scan_ctx_t c = {w, s, v, vx, vy, tick, 0, 0, 0, 0, is_full, 0, 0, 0, 0, 0, 0};
     uint32_t nleave = 0;
-    if (is_full) {
+    if (vis_prev4_mode()) {
+        // Stateless prev4: near records every tick; due far records and
+        // LEAVEs (phase by target id) from a 190u scan; departed targets
+        // LEAVE at their first due tick within 4 of death.
+        c.prev4 = 1;
+        c.p4far = 0; c.scan_r = NEAR;
+        scan_circle(&c);
+        c.p4far = 1;
+        scan_circle_phase(&c);
+        for (uint32_t di = 0; di < g_died_n; di++) {
+            uint16_t q = g_died_slots[di];
+            if (q == v) continue;
+            uint32_t dt = s->died_tick[q], did = s->died_id[q];
+            if (!did || tick < dt || tick >= dt + 4) continue;
+            if (((tick + did) & 3) != 0) continue;
+            float dy = s->died_y[q] - vy;
+            if (dy > 190.0f || dy < -190.0f) continue;
+            float dx = s->died_x[q] - vx;
+            if (dx > 190.0f || dx < -190.0f) continue;
+            if (pair_was(s, v, q, did, tick, (int64_t)dt - 1))
+                PUSH(w->leaves, w->leaves_cap, c.nleave, did);
+        }
+        nleave = c.nleave;
+    } else if (is_full) {
         // 1. recompute: stamp the set, scan KEEP (kept + enters), retain.
         w->tag += 2;
         if (w->tag < 2) {
@@ -533,9 +755,16 @@ packed:;
             wr32le(dst + p + 3, tick);
             wr16le(dst + p + 7, m);
             size_t rp = p + 9;
-            for (uint16_t k = 0; k < m; k++) {
-                memcpy(dst + rp, &s->hot[w->recs[r0 + k]], STATE_RECORD);
-                rp += STATE_RECORD;
+            { // recs are grid indices: copy contiguous g_rec spans
+                uint16_t kk = 0;
+                while (kk < m) {
+                    uint32_t start = w->recs[r0 + kk];
+                    uint32_t run = 1;
+                    while (kk + run < m && w->recs[r0 + kk + run] == start + run) run++;
+                    memcpy(dst + rp, g_rec + (size_t)start * 13, (size_t)run * 13);
+                    rp += (size_t)run * 13;
+                    kk = (uint16_t)(kk + run);
+                }
             }
             p = rp;
         }

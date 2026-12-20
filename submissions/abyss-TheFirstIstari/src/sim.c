@@ -3,6 +3,8 @@
 #include "terrain.h"
 #include "util.h"
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 static const uint64_t R_[6] = {1, 5, 25, 100, 1000, 10000};
 static const uint32_t C_[6] = {600, 850, 950, 990, 999, 1000};
@@ -14,6 +16,9 @@ void sim_init(sim_t *s, uint64_t seed, uint64_t rng_seed) {
     s->hrng.s = seed;
     s->hk = (uint64_t)-1;
     s->next_id = 1;
+    s->hist = calloc((size_t)5 * MAX_PLAYERS, sizeof(histent_t));
+    s->occ = calloc(10000, sizeof(uint16_t));
+    if (!s->hist || !s->occ) die("sim hist oom\n");
 }
 void sim_free(sim_t *s) {
     for (uint32_t i = 0; i < (uint32_t)s->cap * 4; i++) free(s->vis[i]);
@@ -21,6 +26,9 @@ void sim_free(sim_t *s) {
     free(s->dxs); free(s->dys); free(s->move_seq); free(s->flags);
     free(s->layers); free(s->unlocked); free(s->use_last); free(s->use_total); free(s->names);
     free(s->nlen); free(s->hot);
+    free(s->joined); free(s->died_tick); free(s->died_id);
+    free(s->died_x); free(s->died_y);
+    free(s->hist); free(s->occ);
     free(s->sess); free(s->vis); free(s->vis_n); free(s->vis_cap);
     free(s->free);
     memset(s, 0, sizeof *s);
@@ -37,12 +45,17 @@ static int sim_grow(sim_t *s) {
     G(use_last, int32_t); G(use_total, uint64_t);
     { char *p = realloc(s->names, (size_t)cap * 17); if (!p) { return 0; } s->names = p; }
     G(nlen, uint8_t); G(hot, phot_t);
+    G(joined, uint32_t); G(died_tick, uint32_t); G(died_id, uint32_t);
+    G(died_x, float); G(died_y, float);
     G(sess, session_t *);
     { visent_t **p = realloc(s->vis, (size_t)cap * 4 * sizeof *p); if (!p) { return 0; } s->vis = p; }
     { uint16_t *p = realloc(s->vis_n, (size_t)cap * 4 * sizeof *p); if (!p) { return 0; } s->vis_n = p; }
     { uint16_t *p = realloc(s->vis_cap, (size_t)cap * 4 * sizeof *p); if (!p) { return 0; } s->vis_cap = p; }
 #undef G
     memset(s->alive + s->cap, 0, cap - s->cap);
+    memset(s->joined + s->cap, 0, ((size_t)cap - s->cap) * sizeof(uint32_t));
+    memset(s->died_tick + s->cap, 0xFF, ((size_t)cap - s->cap) * sizeof(uint32_t));
+    memset(s->died_id + s->cap, 0, ((size_t)cap - s->cap) * sizeof(uint32_t));
     memset(s->vis + (size_t)s->cap * 4, 0, ((size_t)cap - s->cap) * 4 * sizeof(visent_t *));
     memset(s->hot + s->cap, 0, (size_t)(cap - s->cap) * sizeof(phot_t)); // id 0 = dead
     s->cap = cap;
@@ -62,12 +75,45 @@ uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y
     if (nid == 0) nid = s->next_id++; // ids non-zero
     s->alive[slot] = 1;
     s->ids[slot] = nid;
-    float sx = (float)(rng_f64(&s->rng) * 10000.0), sy = (float)(rng_f64(&s->rng) * 10000.0);
-    if (terrain_loaded()) { // spawns must allow layer 0 (bots check every WELCOME)
-        for (int t = 0; t < 100 && !(terrain_cell_f32(sx, sy) & 1); t++) {
-            sx = (float)(rng_f64(&s->rng) * 10000.0);
-            sy = (float)(rng_f64(&s->rng) * 10000.0);
+    float sx = 0, sy = 0;
+    { // Spawn rule: best of 8 layer-0 candidates by quietest 300u box, away
+      // from the hotspot (SPAWN=uniform restores plain random for A/B).
+        static int spread = -1;
+        if (spread < 0) {
+            const char *e = getenv("SPAWN");
+            spread = !(e && !strcmp(e, "uniform"));
         }
+        float bsx = 0, bsy = 0;
+        uint32_t best = UINT32_MAX;
+        int ncand = spread ? 8 : 1;
+        for (int cnd = 0; cnd < ncand; cnd++) {
+            float cx = (float)(rng_f64(&s->rng) * 10000.0);
+            float cy = (float)(rng_f64(&s->rng) * 10000.0);
+            if (terrain_loaded()) { // spawns must allow layer 0 (bots check every WELCOME)
+                for (int t = 0; t < 100 && !(terrain_cell_f32(cx, cy) & 1); t++) {
+                    cx = (float)(rng_f64(&s->rng) * 10000.0);
+                    cy = (float)(rng_f64(&s->rng) * 10000.0);
+                }
+                if (!(terrain_cell_f32(cx, cy) & 1)) continue;
+            }
+            uint32_t score = 0;
+            if (spread) {
+                // quietest 300u box via the coarse occupancy grid (rebuilt
+                // per tick in sim_refresh_hot; O(1) per candidate)
+                int gx = (int)(cx / 100.0f), gy = (int)(cy / 100.0f);
+                for (int yy = gy - 1; yy <= gy + 1; yy++) {
+                    if (yy < 0 || yy > 99) continue;
+                    for (int xx = gx - 1; xx <= gx + 1; xx++) {
+                        if (xx < 0 || xx > 99) continue;
+                        score += s->occ[yy * 100 + xx];
+                    }
+                }
+                float hx = (float)s->hx - cx, hy = (float)s->hy - cy;
+                if (hx * hx + hy * hy < 160000.0f) score += 1000000u; // <400u from hotspot
+            }
+            if (score < best) { best = score; bsx = cx; bsy = cy; }
+        }
+        if (best != UINT32_MAX) { sx = bsx; sy = bsy; }
     }
     s->xs[slot] = sx; s->ys[slot] = sy;
     s->dxs[slot] = s->dys[slot] = 0;
@@ -90,8 +136,12 @@ uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y
     *x = s->xs[slot]; *y = s->ys[slot]; *id = nid;
     return slot;
 }
-void sim_remove(sim_t *s, uint16_t slot) {
+void sim_remove(sim_t *s, uint16_t slot, uint32_t tick) {
     if (!s->alive[slot]) return;
+    s->died_tick[slot] = tick;
+    s->died_id[slot] = s->ids[slot];
+    s->died_x[slot] = s->xs[slot];
+    s->died_y[slot] = s->ys[slot];
     s->alive[slot] = 0;
     s->hot[slot].id = 0; // recheck reads hot only: id 0 = dead
     for (int p = 0; p < 4; p++) {
@@ -138,12 +188,26 @@ void sim_step(sim_t *s) {
     }
 }
 void sim_refresh_hot(sim_t *s) {
+    memset(s->occ, 0, 10000 * sizeof(uint16_t));
     for (uint32_t i = 0; i < s->n; i++) {
         if (!s->alive[i]) continue;
         s->hot[i].id = s->ids[i];
         s->hot[i].x = s->xs[i];
         s->hot[i].y = s->ys[i];
         s->hot[i].flags = s->flags[i];
+        int gx = (int)(s->xs[i] / 100.0f), gy = (int)(s->ys[i] / 100.0f);
+        if ((unsigned)gx > 99) gx = gx < 0 ? 0 : 99;
+        if ((unsigned)gy > 99) gy = gy < 0 ? 0 : 99;
+        s->occ[gy * 100 + gx]++;
+    }
+}
+void sim_refresh_hist(sim_t *s, uint32_t tick) {
+    size_t base = (size_t)(tick % 5) * MAX_PLAYERS;
+    for (uint32_t i = 0; i < s->n; i++) {
+        if (!s->alive[i]) continue;
+        s->hist[base + i].x = s->xs[i];
+        s->hist[base + i].y = s->ys[i];
+        s->hist[base + i].id = s->ids[i];
     }
 }
 // splitmix draw + reflection, f64 exactly per spec (+ terrain redraw/snap)

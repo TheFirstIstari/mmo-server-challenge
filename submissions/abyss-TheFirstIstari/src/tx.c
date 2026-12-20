@@ -8,12 +8,18 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <sched.h>
+#include <stdio.h>
+#include "util.h"
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 #define NPORTS 16
-#define BATCH 64
+#define BATCH 128
 
 typedef struct {
-    tx_block_t blocks[TX_DEPTH];
+    tx_block_t *blocks; // [depth], allocated in tx_init (TX_DEPTH env, default 8)
     tx_block_t *current, *free;
     struct sender *sender;
     struct {
@@ -29,6 +35,8 @@ typedef struct sender {
     pthread_mutex_t lock;
     pthread_cond_t ready, returned;
     tx_block_t *first, *last;
+    _Atomic int has_work; // spin-then-park wake fast path
+    int idx;              // sender index (pinning offset)
 } sender_t;
 
 static portq_t g_tx[NPORTS];
@@ -38,11 +46,20 @@ static int g_nsenders;
 static int g_async_started;
 static _Atomic uint64_t g_calls, g_drops, g_qmax, g_send_ns, g_outstanding;
 static _Atomic uint64_t g_cbytes, g_cmax;
+static _Atomic uint64_t g_qmaxw, g_wait_ns, g_lag_ns, g_nblocks;
+static uint64_t g_stagger_ns; // TX_STAGGER_US total spread across senders (0=off)
 void tx_stats(uint64_t *calls, uint64_t *drops, uint64_t *qmax, uint64_t *send_ns,
               uint64_t *cbytes, uint64_t *cmax) {
     *calls = atomic_load(&g_calls); *drops = atomic_load(&g_drops);
     *qmax = atomic_load(&g_qmax); *send_ns = atomic_load(&g_send_ns);
     *cbytes = atomic_load(&g_cbytes); *cmax = atomic_load(&g_cmax);
+}
+void tx_stats_window(uint64_t *qmaxw, uint64_t *wait_ns, uint64_t *lag_ns,
+                     uint64_t *nblocks) {
+    *qmaxw = atomic_exchange(&g_qmaxw, 0);
+    *wait_ns = atomic_exchange(&g_wait_ns, 0);
+    *lag_ns = atomic_exchange(&g_lag_ns, 0);
+    *nblocks = atomic_exchange(&g_nblocks, 0);
 }
 int tx_nsenders(void) { return g_async_started ? g_nsenders : 0; }
 
@@ -122,14 +139,64 @@ static void send_block(tx_block_t *b) {
 
 static void *send_loop(void *arg) {
     sender_t *s = arg;
-    pthread_mutex_lock(&s->lock);
+    { // pin after tick(1)+rx+fan slots in topology order (PIN=off disables)
+        const char *ep = getenv("PIN");
+        if (!ep || strcmp(ep, "off")) {
+            int order[64];
+            int no = cpu_order(order, 64);
+            if (no > 0) {
+                int nrx = getenv("N_RX") ? atoi(getenv("N_RX")) : 2;
+                int nfan = getenv("N_FAN") ? atoi(getenv("N_FAN")) : 8;
+                pin_self(order[(1 + nrx + nfan + s->idx) % no]);
+            }
+        }
+    }
     for (;;) {
-        while (!s->first) pthread_cond_wait(&s->ready, &s->lock);
+        // Spin briefly on the atomic flag (condvar wake latency is on every
+        // block's delivery path), then park on the condvar.
+        int spins = 0;
+        while (!atomic_load_explicit(&s->has_work, memory_order_acquire)) {
+            if (++spins < 2000) {
+#if defined(__x86_64__)
+                _mm_pause();
+#else
+                atomic_signal_fence(memory_order_seq_cst);
+#endif
+                continue;
+            }
+            pthread_mutex_lock(&s->lock);
+            if (!s->first) {
+                atomic_store_explicit(&s->has_work, 0, memory_order_relaxed);
+                pthread_cond_wait(&s->ready, &s->lock);
+            }
+            pthread_mutex_unlock(&s->lock);
+            spins = 0;
+        }
+        pthread_mutex_lock(&s->lock);
         tx_block_t *b = s->first;
+        if (!b) {
+            atomic_store_explicit(&s->has_work, 0, memory_order_relaxed);
+            pthread_mutex_unlock(&s->lock);
+            continue;
+        }
         s->first = b->next;
-        if (!s->first) s->last = NULL;
+        if (!s->first) {
+            s->last = NULL;
+            atomic_store_explicit(&s->has_work, 0, memory_order_relaxed);
+        }
         pthread_mutex_unlock(&s->lock);
         uint64_t t0 = tx_now();
+        if (b->scheduled_ns) atomic_fetch_add(&g_lag_ns, t0 - b->scheduled_ns);
+        atomic_fetch_add(&g_nblocks, 1);
+        if (g_stagger_ns && b->scheduled_ns) { // spread flushes vs ENA microbursts
+            uint64_t tgt = b->scheduled_ns + (uint64_t)s->idx * g_stagger_ns / 8;
+            if (tgt > t0) {
+                uint64_t d = tgt - t0;
+                struct timespec ts = {(time_t)(d / 1000000000ull), (long)(d % 1000000000ull)};
+                nanosleep(&ts, NULL);
+            }
+        }
+        t0 = tx_now();
         send_block(b);
         atomic_fetch_add(&g_send_ns, tx_now() - t0);
         atomic_fetch_sub(&g_outstanding, 1);
@@ -138,16 +205,24 @@ static void *send_loop(void *arg) {
         b->next = q->free;
         q->free = b;
         pthread_cond_broadcast(&s->returned);
+        pthread_mutex_unlock(&s->lock);
     }
     return NULL;
 }
 
 void tx_init(const int *fds) {
     g_fds = fds;
+    int depth = 8;
+    const char *ed = getenv("TX_DEPTH");
+    if (ed) depth = atoi(ed);
+    if (depth < 1) depth = 1;
+    if (depth > TX_DEPTH_MAX) depth = TX_DEPTH_MAX;
     for (int p = 0; p < NPORTS; p++) {
+        g_tx[p].blocks = calloc((size_t)depth, sizeof(tx_block_t));
+        if (!g_tx[p].blocks) { fprintf(stderr, "tx block oom\n"); exit(1); }
         g_tx[p].current = &g_tx[p].blocks[0];
         g_tx[p].blocks[0].port = p;
-        for (int i = 1; i < TX_DEPTH; i++) {
+        for (int i = 1; i < depth; i++) {
             g_tx[p].blocks[i].port = p;
             g_tx[p].blocks[i].next = g_tx[p].free;
             g_tx[p].free = &g_tx[p].blocks[i];
@@ -158,15 +233,30 @@ void tx_init(const int *fds) {
     long q = sysconf(_SC_NPROCESSORS_ONLN);
     if (q > 0) ncpu = q;
 #endif
-    g_nsenders = ncpu <= 2 ? 0 : ncpu > 8 ? 8 : (int)ncpu;
+    const char *est = getenv("TX_STAGGER_US");
+    if (est) {
+        long v = atol(est);
+        if (v < 0) v = 0;
+        if (v > 40000) v = 40000;
+        g_stagger_ns = (uint64_t)v * 1000ull;
+    }
+    const char *es = getenv("FANOUT_SENDERS");
+    if (es) {
+        int v = atoi(es);
+        g_nsenders = v < 0 ? 0 : v > 8 ? 8 : v; // 0 = inline send on fan workers
+    } else {
+        g_nsenders = ncpu <= 2 ? 0 : ncpu > 8 ? 8 : (int)ncpu;
+    }
 }
 
 static void start_senders(void) {
     for (int i = 0; i < g_nsenders; i++) {
         sender_t *s = &g_senders[i];
+        s->idx = i;
         pthread_mutex_init(&s->lock, NULL);
         pthread_cond_init(&s->ready, NULL);
         pthread_cond_init(&s->returned, NULL);
+        atomic_init(&s->has_work, 0);
         pthread_t th;
         if (pthread_create(&th, NULL, send_loop, s)) break;
         pthread_detach(th);
@@ -187,6 +277,7 @@ static void queue_block(int port) {
     if (!s) { send_block(b); return; } // sync fallback (<512 online or no senders)
     b->next = NULL;
     q->current = NULL;
+    b->scheduled_ns = tx_now();
     pthread_mutex_lock(&s->lock);
     if (s->last) s->last->next = b;
     else s->first = b;
@@ -194,6 +285,9 @@ static void queue_block(int port) {
     uint64_t cur = atomic_fetch_add(&g_outstanding, 1) + 1;
     uint64_t mx = atomic_load(&g_qmax);
     if (cur > mx) atomic_compare_exchange_strong(&g_qmax, &mx, cur);
+    uint64_t mw = atomic_load(&g_qmaxw);
+    if (cur > mw) atomic_compare_exchange_strong(&g_qmaxw, &mw, cur);
+    atomic_store_explicit(&s->has_work, 1, memory_order_release);
     pthread_cond_signal(&s->ready);
     pthread_mutex_unlock(&s->lock);
 }
@@ -212,7 +306,11 @@ tx_seg_t *tx_reserve(int port, int rows, int pending) {
         if (!s) q->current = &q->blocks[0]; // sync path reuses block 0
         else {
             pthread_mutex_lock(&s->lock);
-            while (!q->free) pthread_cond_wait(&s->returned, &s->lock);
+            if (!q->free) {
+                uint64_t w0 = tx_now();
+                while (!q->free) pthread_cond_wait(&s->returned, &s->lock);
+                atomic_fetch_add(&g_wait_ns, tx_now() - w0);
+            }
             q->current = q->free;
             q->free = q->free->next;
             pthread_mutex_unlock(&s->lock);

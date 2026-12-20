@@ -4,7 +4,7 @@
 #include "sim.h"
 
 void fan_init(void);          // allocate grid arrays (call once)
-void fan_build(sim_t *s);     // tick thread: grid from alive players
+void fan_build(sim_t *s, uint32_t tick); // tick thread: grid + history from alive players
 uint32_t fan_count(void);     // players in grid
 
 typedef struct fan_w fan_w_t;

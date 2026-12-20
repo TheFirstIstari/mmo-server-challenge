@@ -183,6 +183,7 @@ static void mksess(session_t *s, uint32_t id, int port, struct sockaddr_in *addr
 }
 
 int main(void) {
+    setenv("VIS", "prev4", 1); // this scenario pins prev4 semantics (default is stamp)
     int fds[16];
     struct sockaddr_in faddr;
     for (int i = 0; i < 16; i++) fds[i] = mksock(&faddr);
@@ -221,17 +222,16 @@ int main(void) {
                 CHECK(sess_queue_rel(&sa, f.p, f.len, (uint32_t)-1) == 0, "storm queue");
             buf_free(&f);
         }
-        fan_build(&s);
+        fan_build(&s, t);
         fan_shard(w, &s, t, 0, 1, fds);
         drain_cli(ca_sock, &snap, t, 5000, 5000);
         CHECK(snap.has_te && snap.te_ok, "A tick_end t=%u", t);
         CHECK(has_rec(&snap, 2), "A sees B t=%u", t);
-        // C enters on A's first full (t=3), then viewer's fulls (7);
-        // target turns (5,9) no longer send far (viewer-stagger).
-        int want_c = (t == 3 || t == 7);
+        // C (id 3, far at ~141u) records on its due ticks (t+id)%4==0 (prev4).
+        int want_c = (t == 1 || t == 5 || t == 9);
         CHECK(has_rec(&snap, 3) == want_c, "A sees C t=%u", t);
         if (t == 0) CHECK(has_id(snap.infos, snap.ninfo, 2), "INFO B t0 (near immediate)");
-        if (t == 3) CHECK(has_id(snap.infos, snap.ninfo, 3), "INFO C t3 (far on full)");
+        if (t == 1) CHECK(has_id(snap.infos, snap.ninfo, 3), "INFO C t1 (far on due)");
         if (t == 5) CHECK(snap.ndgram >= 3, "multi-dgram %d", snap.ndgram);
         for (int i = 0; i < snap.ninfo; i++) if (snap.infos[i] < 8) infoed[snap.infos[i]] = 1;
         for (int i = 0; i < snap.nrec; i++) CHECK(infoed[snap.recs[i].id], "INFO before pos id=%u t=%u", snap.recs[i].id, t);
@@ -242,8 +242,8 @@ int main(void) {
         check_vis_uniq(&s, A, t); check_vis_uniq(&s, B, t); check_vis_uniq(&s, C, t);
     }
     // move C away: partial t=10 (C not due) keeps it, full t=11 leaves it
-    s.xs[C] = 9000; s.ys[C] = 9000;
-    fan_build(&s);
+    s.xs[C] = 5170; s.ys[C] = 5000; // 170u from A: outside view, inside prev4 leave-scan band
+    fan_build(&s, 10);
     fan_shard(w, &s, 10, 0, 1, fds);
     drain_cli(ca_sock, &snap, 10, 5000, 5000);
     CHECK(!has_id(snap.leaves, snap.nleave, 3), "LEAVE C waits for due");
@@ -251,17 +251,18 @@ int main(void) {
     for (int i = 0; i < snap.ninfo; i++) if (snap.infos[i] < 8) infoed[snap.infos[i]] = 1;
     for (int i = 0; i < snap.nrec; i++) CHECK(infoed[snap.recs[i].id], "INFO before pos id=%u t=10", snap.recs[i].id);
     // slot reuse: remove B, add D (reuses slot); t=11 is A's full turn
-    sim_remove(&s, B);
+    sim_remove(&s, B, 11);
     float dx, dy; uint32_t did;
     uint16_t D = sim_add(&s, &sd, "D", &dx, &dy, &did);
     s.last_join_tick = 11; // D joins now (re-arms prestamping)
+    s.joined[D] = 11;
     CHECK(D == B && did == 4, "slot reuse D=%u id=%u", D, did);
     s.xs[D] = 5010; s.ys[D] = 5010;
-    fan_build(&s);
+    fan_build(&s, 11);
     fan_shard(w, &s, 11, 0, 1, fds);
     drain_cli(ca_sock, &snap, 11, 5000, 5000);
-    CHECK(has_id(snap.leaves, snap.nleave, 3) && !has_rec(&snap, 3), "LEAVE C");
-    CHECK(has_id(snap.leaves, snap.nleave, 2), "LEAVE old B");
+    CHECK(!has_id(snap.leaves, snap.nleave, 3), "LEAVE C waits for due t13");
+    CHECK(!has_id(snap.leaves, snap.nleave, 2), "LEAVE old B waits for due t14");
     CHECK(has_id(snap.infos, snap.ninfo, 4) && has_rec(&snap, 4), "INFO new D");
     for (int i = 0; i < snap.ninfo; i++) if (snap.infos[i] < 8) infoed[snap.infos[i]] = 1;
     for (int i = 0; i < snap.nrec; i++) CHECK(infoed[snap.recs[i].id], "INFO before pos id=%u t=11", snap.recs[i].id);
@@ -273,14 +274,23 @@ int main(void) {
     fan_w_t *w2[4];
     for (int i = 0; i < 4; i++) w2[i] = fan_w_new();
     flush_sock(ca_sock); flush_sock(cc_sock); flush_sock(cd_sock);
-    fan_build(&s);
+    fan_build(&s, 12);
     for (int i = 0; i < 4; i++) fan_shard(w2[i], &s, 12, i, 4, fds);
     drain_cli(ca_sock, &snap, 12, 5000, 5000);
     CHECK(snap.nte == 1, "A served once (%d)", snap.nte);
-    drain_cli(cc_sock, &snap, 12, 9000, 9000);
+    drain_cli(cc_sock, &snap, 12, 5170, 5000);
     CHECK(snap.nte == 1, "C served once (%d)", snap.nte);
     drain_cli(cd_sock, &snap, 12, 5010, 5010);
     CHECK(snap.nte == 1, "D served once (%d)", snap.nte);
+    // prev4 LEAVEs land on the targets' due ticks: C (id3) at 13, old B (id2) at 14
+    fan_build(&s, 13);
+    fan_shard(w, &s, 13, 0, 1, fds);
+    drain_cli(ca_sock, &snap, 13, 5000, 5000);
+    CHECK(has_id(snap.leaves, snap.nleave, 3) && !has_rec(&snap, 3), "LEAVE C due t13");
+    fan_build(&s, 14);
+    fan_shard(w, &s, 14, 0, 1, fds);
+    drain_cli(ca_sock, &snap, 14, 5000, 5000);
+    CHECK(has_id(snap.leaves, snap.nleave, 2), "LEAVE old B due t14");
     for (int i = 0; i < 4; i++) fan_w_free(w2[i]);
 
     for (int i = 0; i < 16; i++) close(fds[i]);

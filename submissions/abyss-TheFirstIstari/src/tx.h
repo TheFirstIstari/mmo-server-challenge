@@ -4,7 +4,7 @@
 #pragma once
 #include <stdint.h>
 
-enum { TX_CLIENTS = 128, TX_DEPTH = 4, TX_GSO_PARTS = 46, TX_MAX_SEGS = 255 };
+enum { TX_CLIENTS = 128, TX_DEPTH_MAX = 16, TX_GSO_PARTS = 46, TX_MAX_SEGS = 255 };
 
 typedef struct { uint16_t size; uint8_t *bytes; } tx_seg_t;
 
@@ -31,4 +31,8 @@ uint64_t tx_now(void);
 // on the fan workers.
 void tx_stats(uint64_t *calls, uint64_t *drops, uint64_t *qmax, uint64_t *send_ns,
               uint64_t *cbytes, uint64_t *cmax);
+// Per-window sender diagnostics (reset on read): max outstanding blocks in
+// window, fan wait ns in tx_reserve, ready->flush lag ns (sum over blocks).
+void tx_stats_window(uint64_t *qmaxw, uint64_t *wait_ns, uint64_t *lag_ns,
+                     uint64_t *nblocks);
 int tx_nsenders(void); // 0 until started (sync fallback); else sender count

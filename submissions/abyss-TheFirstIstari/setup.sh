@@ -45,3 +45,14 @@ if [ -n "${IFACE:-}" ]; then
     i=$((i + 1))
   done
 fi
+# ENA IRQ affinity: round-robin the interface's interrupt vectors over all
+# vCPUs so RX softirq/NAPI work spreads with the queues (best-effort).
+if [ -n "${IFACE:-}" ]; then
+  i=0; ncpu=$(nproc 2>/dev/null || echo 8)
+  for d in /proc/irq/[0-9]*; do
+    if grep -qs "$IFACE" "$d/actions" 2>/dev/null; then
+      printf '%x' $((1 << (i % ncpu))) > "$d/smp_affinity" 2>/dev/null || true
+      i=$((i + 1))
+    fi
+  done
+fi

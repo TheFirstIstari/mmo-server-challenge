@@ -43,3 +43,7 @@ static inline uint64_t now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+
+// ---- CPU topology / pinning (bench box: 4 cores x SMT2; primaries first) ----
+int cpu_order(int *out, int max); // ordered online cpus: one per core, then siblings
+void pin_self(int cpu);           // best-effort affinity for the calling thread

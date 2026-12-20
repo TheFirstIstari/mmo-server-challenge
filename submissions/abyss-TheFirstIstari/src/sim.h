@@ -17,6 +17,8 @@ typedef struct { uint16_t slot; uint16_t _pad; uint32_t id; } visent_t;
 // id == 0 iff the slot is dead: the fan-out recheck reads hot[] only, so one
 // cache line per visible entry instead of four (alive/ids/xs/ys).
 typedef struct { uint32_t id; float x, y; uint8_t flags, _p[3]; } phot_t;
+// prev4 history entry (packed: one cache line per (tick,slot) lookup).
+typedef struct { float x, y; uint32_t id; } histent_t;
 typedef struct {
     // hot SoA, indexed by slot
     uint8_t *alive;
@@ -29,6 +31,16 @@ typedef struct {
     char *names;         // 17 bytes each
     uint8_t *nlen;       // strlen per slot (set at join, avoids per-INFO strlen)
     phot_t *hot;         // refreshed per tick post-movement (fan-out reads)
+    uint32_t *joined;      // tick this occupant joined (0 = epoch/unknown)
+    // prev4 history ring: [5 * MAX_PLAYERS], index (tick%5)*MAX_PLAYERS+slot.
+    // Written by fan_build (tick thread); id validates slot reuse (ids unique).
+    // Packed entry: one cache line per (tick,slot) lookup in pair_was.
+    // (histent_t defined above)
+    histent_t *hist;
+    uint16_t *occ; // [100*100] coarse (100u) occupancy, rebuilt in sim_refresh_hot
+    // last death per slot (for stateless LEAVE of departed targets)
+    uint32_t *died_tick, *died_id;
+    float *died_x, *died_y;
     session_t **sess;
     // visible sets (fan-out owned, allocated here), split by due phase:
     // entries live in the list matching their due tick (tick%4), so the
@@ -58,7 +70,9 @@ void sim_free(sim_t *s);
 // Add player; name = cleaned ("" = pick "Player<id>"). Outputs spawn + id.
 uint16_t sim_add(sim_t *s, session_t *sess, const char *name, float *x, float *y,
                  uint32_t *id);
-void sim_remove(sim_t *s, uint16_t slot);
+void sim_remove(sim_t *s, uint16_t slot, uint32_t tick);
+// Tick-fresh position history ring write (called by fan_build each tick).
+void sim_refresh_hist(sim_t *s, uint32_t tick);
 void sim_move(sim_t *s, uint16_t slot, uint32_t seq, float dx, float dy);
 // 1 = answered (outcome, balance), 0 = too soon (REJECT 15).
 int sim_use(sim_t *s, uint16_t slot, uint32_t tick, uint16_t *outcome,

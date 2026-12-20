@@ -133,7 +133,7 @@ int main(void) {
                 if (ids[i] == ids[j]) { CHECK(0, "dup id"); goto done_ids; }
     done_ids:;
         // remove all, re-add reuses slots with fresh cooldowns
-        for (int i = 0; i < 600; i++) sim_remove(&s, (uint16_t)i);
+        for (int i = 0; i < 600; i++) sim_remove(&s, (uint16_t)i, 0);
         CHECK(s.nfree == 600, "free stack");
         float x, y; uint32_t id;
         uint16_t p = sim_add(&s, &fake, "R", &x, &y, &id);

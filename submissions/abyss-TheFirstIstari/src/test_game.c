@@ -91,7 +91,7 @@ int main(void) {
             q += 2 + fl;
         }
         CHECK(cells == 4096 && frames >= 1, "rle cells=%zu f=%d", cells, frames);
-        sim_remove(&g, p);
+        sim_remove(&g, p, 0);
         buf_free(&s.stage);
     }
     // ore determinism + harvest + ring cooldown
