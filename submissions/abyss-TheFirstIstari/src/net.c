@@ -411,12 +411,12 @@ int net_run(cfg_t *cfg) {
             uint64_t blobm = udp_stat_blobm();
             uint64_t txc, txdr, txq, txt, txb2, txm;
             tx_stats(&txc, &txdr, &txq, &txt, &txb2, &txm);
-            uint64_t qmaxw, waitns, lagns, nblk;
-            tx_stats_window(&qmaxw, &waitns, &lagns, &nblk);
+            uint64_t qmaxw, waitns, lagns, nblk, pkvns, fluns;
+            tx_stats_window(&qmaxw, &waitns, &lagns, &nblk, &pkvns, &fluns);
             int nsend = tx_nsenders();
             uint32_t hn = tick < 120 ? tick : 120;
             fprintf(stderr,
-                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms max=%.0f/%.0f/%.0f wake=%.0fms/%llu scan=%.1f pack=%.1f+%.1f send=%.1f tx=%lluMB/%lludg drop=%llu waste=%.0f%% grows=%llu blobm=%llu relbig=%llu relmax=%lluKB sndn=%llu sndavg=%lluKB sndmax=%lluKB txq=%llu fanp50=%.0f fanp95=%.0f lag=%.1fms wait=%.2fms/tick spread=%.1fms slow=%d qmaxw=%llu simp95=%.0f drainp95=%.0f\n",
+                    "tick=%u players=%u drain=%.1fms sim=%.1fms fan=%.1fms max=%.0f/%.0f/%.0f wake=%.0fms/%llu scan=%.1f pack=%.1f+%.1f send=%.1f tx=%lluMB/%lludg drop=%llu waste=%.0f%% grows=%llu blobm=%llu relbig=%llu relmax=%lluKB sndn=%llu sndavg=%lluKB sndmax=%lluKB txq=%llu fanp50=%.0f fanp95=%.0f lag=%.1fms wait=%.2fms/tick spread=%.1fms slow=%d qmaxw=%llu simp95=%.0f drainp95=%.0f pkv=%.1f flush=%.1f\n",
                     tick, fan_count(), ad / 1e6 / nt, as / 1e6 / nt, af / 1e6 / nt,
                     md / 1e6, ms / 1e6, mf / 1e6, mwake / 1e6, (unsigned long long)nlate,
                     (psc - last_psc) / 1e6 / nt / n.n_fan, (ppk - last_ppk) / 1e6 / nt / n.n_fan,
@@ -436,7 +436,9 @@ int net_run(cfg_t *cfg) {
                     (double)waitns / 1e6 / nt,
                     (double)(wmax - wmin) / 1e6 / nt, slow_w,
                     (unsigned long long)qmaxw,
-                    hist_pct(hist_s, tick, hn, 950) / 1e6, hist_pct(hist_d, tick, hn, 950) / 1e6);
+                    hist_pct(hist_s, tick, hn, 950) / 1e6, hist_pct(hist_d, tick, hn, 950) / 1e6,
+                    nsend ? ((txt - last_txt) - (double)fluns) / 1e6 / nt / nsend : 0.0,
+                    nsend ? (double)fluns / 1e6 / nt / nsend : 0.0);
 #ifdef FAN_INSTR
             fprintf(stderr,
                     "  instr filt=%.1fms emit=%.1fms due=%.1fms ret=%.1fms cand=%.1fM duescan=%.1fM duehit=%.1fM\n",

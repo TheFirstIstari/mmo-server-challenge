@@ -6,6 +6,7 @@
 #include <math.h>
 #include <string.h>
 #include <netinet/in.h>
+#include <sched.h>
 
 #define GRID 400
 #define CELL 25.0f
@@ -24,6 +25,8 @@ static float *g_x, *g_y;
 static uint32_t *g_id;
 static uint8_t *g_fl;
 static uint32_t g_n;
+static _Atomic uint32_t g_next_slot; // steal-mode viewer claim counter (reset in fan_build)
+static _Atomic int g_workers_done; // steal-inline drain termination (reset in fan_build)
 static uint8_t *g_rec; // 13-byte STATE records in grid order (prev4 emit spans)
 static float *g_h4x, *g_h4y; // tick-4 positions in grid order (streaming tau tests)
 static uint32_t *g_h4id;
@@ -52,6 +55,8 @@ void fan_init(void) {
 }
 void fan_build(sim_t *s, uint32_t tick) {
     sim_refresh_hot(s); // tick-fresh positions/flags for STATE + grid
+    atomic_store_explicit(&g_next_slot, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_workers_done, 0, memory_order_relaxed);
     sim_refresh_hist(s, tick); // prev4 history ring for stateless visibility
     memset(g_start, 0, sizeof g_start);
     for (uint32_t i = 0; i < s->n; i++) {
@@ -733,7 +738,7 @@ packed:;
     w->content += content;
     uint32_t ack = atomic_load_explicit(&sess->recv_next, memory_order_relaxed);
     int port = sess->port;
-    tx_seg_t *tsegs = tx_reserve(port, (int)c.nrec, npiece);
+    tx_seg_t *tsegs = tx_reserve(port, nd, (int)content);
     uint8_t *base = tsegs[0].bytes;
     size_t off = 0;
     for (int i = 0; i < nd; i++) {
@@ -795,15 +800,53 @@ packed:;
 
 void fan_shard(fan_w_t *w, sim_t *s, uint32_t tick, int shard, int nshards, const int *fds) {
     (void)fds; // sends go through TxBlocks (tx_init fds), flushed below
+    static int steal = -1;
+    if (steal < 0) {
+        const char *e = getenv("FAN_STEAL");
+        steal = (e && e[0] != '0') ? 1 : 0;
+    }
+    if (steal) {
+        // Work-stealing pack: claim viewer chunks atomically (any port);
+        // per-port block locking lives in tx_reserve/tx_commit. Eliminates
+        // the slowest-port-shard straggler at B2. In inline mode (no sender
+        // threads) workers also drain the flush queue (tx_drain_one).
+        for (;;) {
+            uint32_t base = atomic_fetch_add_explicit(&g_next_slot, 32, memory_order_relaxed);
+            if (base >= s->n) break;
+            uint32_t end = base + 32 < s->n ? base + 32 : s->n;
+            for (uint32_t v = base; v < end; v++) {
+                if (!s->alive[v] || !s->sess[v]) continue;
+                build_viewer(w, s, (uint16_t)v, tick, fds);
+            }
+            while (tx_drain_one()) { }
+        }
+        for (int p = 0; p < 16; p++) tx_flush_port(p);
+        atomic_fetch_add_explicit(&g_workers_done, 1, memory_order_release);
+        while (tx_flush_pending() ||
+               atomic_load_explicit(&g_workers_done, memory_order_acquire) < nshards) {
+            if (!tx_drain_one()) sched_yield();
+        }
+        return;
+    }
     // Port sharding: each port is packed by exactly one worker per tick, so a
     // port's TxBlock needs no locking. Ports are bot-random, so full/partial
     // phases stay balanced across workers (like contiguous slot ranges did).
+    uint32_t mine = 0;
     for (uint32_t v = 0; v < s->n; v++) {
         if (!s->alive[v]) continue;
         session_t *se = s->sess[v];
         if (!se || (se->port % (uint32_t)nshards) != (uint32_t)shard) continue;
         build_viewer(w, s, (uint16_t)v, tick, fds);
+        if (tx_inline_flush() && ((++mine) & 63) == 0)
+            while (tx_drain_one()) { }
     }
     for (int p = 0; p < 16; p++)
         if ((p % nshards) == shard) tx_flush_port(p);
+    if (tx_inline_flush()) {
+        atomic_fetch_add_explicit(&g_workers_done, 1, memory_order_release);
+        while (tx_flush_pending() ||
+               atomic_load_explicit(&g_workers_done, memory_order_acquire) < nshards) {
+            if (!tx_drain_one()) sched_yield();
+        }
+    }
 }

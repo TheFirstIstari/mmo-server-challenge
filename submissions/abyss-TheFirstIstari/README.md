@@ -48,7 +48,7 @@ MIT entry — thank you!): land/docks/shelves, layers 0+1 free, hotspot in docks
   (best of 8 layer-0 candidates by quietest 300u neighbourhood, away from
   the hotspot; `SPAWN=uniform` disables) so join storms don't land in crowds.
 - Async send pipeline: fan packs snapshots into per-port TxBlocks (128
-  clients/block, `TX_DEPTH` deep per port, default 8); dedicated senders
+  clients/block, `TX_DEPTH` deep per port, default 16); dedicated senders
   (spin-then-park wakeup) `sendmmsg` them with UDP GSO (46 segs/message,
   exact-size segments only — no padding), hiding kernel send behind
   userspace pack. Optional sender stagger (`TX_STAGGER_US`) spreads flushes
